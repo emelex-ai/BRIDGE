@@ -1,6 +1,11 @@
 # 0018. Spanish has its letters and phonemes, and rows are coded to stay apart
 
-Status: Accepted
+Status: Accepted, amended by [0019](0019-the-phonological-decoder-chooses-a-kind-then-a-phoneme.md)
+
+> The codings hold, and so does the rule that set them. Its reason is stated differently
+> now. The decoder chooses a row through the features, so two rows one feature apart are
+> told apart by one feature's score alone. The pinned closest-phoneme values this record
+> lists are gone with those metrics. See 0019.
 Date: 2026-11-27
 Amends [0002](0002-phoneme-row-ids-replace-ragged-feature-lists.md), whose table had 91
 rows. Closes issues #237 and #238.

@@ -1,11 +1,15 @@
 # 0002. Phonology uses (batch, sequence) row ids, matching orthography
 
 Status: Accepted, superseded in part by [0017](0017-positions-are-computed-for-any-length.md)
+and amended by [0019](0019-the-phonological-decoder-chooses-a-kind-then-a-phoneme.md)
 
 > The row ids this record chose still hold, and the feature matrix is still a
 > non-persistent buffer. One sentence is superseded: "existing checkpoints keep loading
 > under `strict=True`". A checkpoint from a model with position tables is refused when it
 > loads, with no migration. See 0017.
+>
+> Row ids go further than this record took them. The labels and the generated tokens are
+> row ids too, and nothing a caller is handed is in feature space. See 0019.
 Date: 2026-08-30
 Issue: #221
 

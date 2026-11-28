@@ -5,7 +5,7 @@ before the phonological refactor (issue #221). This module rebuilds the same obj
 asserts every recorded value that still describes them.
 
 **The fixture is immutable.** Regenerating it to make a test pass destroys the only thing
-it is for. Five groups of recorded values are superseded. Each is handled by reducing its
+it is for. Six groups of recorded values are superseded. Each is handled by reducing its
 assertions here to what still holds, and the fixture is not touched.
 
 **Orthographic generation.** Generation seeds the orthographic decoder with the
@@ -89,6 +89,28 @@ positions a side, so the rewrite is not vacuous: every other position is read as
 was. The recorded gradient is first checked to be the count its test describes, taken over
 the recorded sets, so nothing else it held is dropped. The model's gradient is then
 compared with the same count over the rewritten sets.
+
+**The phonological output.** The recording was made by a decoder that answered 35 yes or
+no questions at each position, one for each feature column. The decoder now chooses a row
+of the phoneme table (``docs/decisions/0019``), so four recorded forms describe outputs
+that no longer exist:
+
+* ``phon_pad_id``, ``phon_bos_id`` and ``phon_eos_id`` are feature columns, 35, 31 and 32.
+  ``VocabSpec`` holds the rows of those tokens. Each recorded column is asserted to be the
+  one feature of the row now held.
+* ``phon_targets`` is ``(9, 10, 35)``, one class per feature. Labels are row ids, and their
+  features, read from the table, are asserted against the recording exactly as before.
+* Phonological logits are ``(9, 2, 10, 35)``. The model returns the log-probability of each
+  of the table's rows, ``(9, rows, 10)``. The batch size, the sequence length and the dtype
+  are still the recorded ones, and each position is checked to be a distribution.
+* ``phon_tokens`` holds feature sets, ``phon_probs`` one probability per feature and
+  ``phon_vecs`` the thresholded vector. The recording is first checked to say one thing
+  three ways: the vectors are the probabilities above one half, and the tokens are the
+  vectors' features after a ``[BOS]``, so nothing else it held is dropped. What still holds
+  is asserted: the pathway fills its phonological fields, a row opens with the token whose
+  one feature is the recorded ``[BOS]`` column, every id is a row of the table, and the
+  probabilities have the recorded dtype. The recorded lengths are no longer asserted:
+  every recorded row ended on its first step, which was a fact about those weights.
 
 **Two differences of form are bridged, not asserted.** The fixture holds phonology as a
 ragged ``list[list[Tensor]]`` of feature indices and the tokenizer returns a
@@ -259,6 +281,9 @@ def rebuilt(baseline):
             vocab=VocabSpec(
                 **{k: v for k, v in baseline["vocab"].items() if k in VocabSpec.model_fields},
                 orth_language_ids=tokenizer.orth_language_ids,
+                phon_pad_row=tokenizer.phon_pad_row,
+                phon_bos_row=tokenizer.phon_bos_row,
+                phon_eos_row=tokenizer.phon_eos_row,
             ),
             d_model=baseline["d_model"],
             nhead=baseline["nhead"],
@@ -272,13 +297,21 @@ def rebuilt(baseline):
 
 # Recorded fields that VocabSpec deliberately does not carry: nothing read them.
 RETIRED_VOCAB_FIELDS = {"orth_spc_id", "phon_spc_id"}
+# Recorded phonological ids are feature columns. VocabSpec holds the rows of the same tokens.
+ROW_FIELD_OF = {
+    "phon_pad_id": "phon_pad_row",
+    "phon_bos_id": "phon_bos_row",
+    "phon_eos_id": "phon_eos_row",
+}
 
 
 def test_vocab_spec_unchanged(baseline, rebuilt):
-    """Superseded in one value; see this module's docstring. The recorded
+    """Superseded in four values; see this module's docstring. The recorded
     ``orth_vocab_size`` is the size before the Spanish characters, which sit after every
-    entry it counted. Every other recorded value is the tokenizer's, exactly."""
+    entry it counted. The three recorded phonological ids are the feature columns of the
+    rows the spec holds. Every other recorded value is the tokenizer's, exactly."""
     tokenizer, _, _ = rebuilt
+    table = tokenizer.phoneme_tokenizer.phoneme_table
     current = VocabSpec.from_tokenizer(tokenizer).model_dump()
     for key, expected in baseline["vocab"].items():
         if key in RETIRED_VOCAB_FIELDS:
@@ -287,6 +320,11 @@ def test_vocab_spec_unchanged(baseline, rebuilt):
         if key == "orth_vocab_size":
             assert current[key] - len(SPANISH_CHARACTERS) == expected, f"VocabSpec.{key} changed"
             assert tokenizer.char_tokenizer.vocab[expected:] == list(SPANISH_CHARACTERS)
+            continue
+        if key in ROW_FIELD_OF:
+            assert key not in current, f"VocabSpec.{key} came back"
+            row = current[ROW_FIELD_OF[key]]
+            assert table.features_of(row).tolist() == [expected], f"VocabSpec.{key} changed"
             continue
         assert current[key] == expected, f"VocabSpec.{key} changed"
 
@@ -322,11 +360,19 @@ def test_phonological_feature_sets_unchanged(baseline, rebuilt, side):
 
 
 def test_phon_targets_unchanged(baseline, rebuilt):
-    """Superseded at three phonemes; see this module's docstring."""
-    _, example, _ = rebuilt
+    """Superseded at three phonemes and in form; see this module's docstring. The labels
+    are row ids, and the features of each row are compared with the recording."""
+    tokenizer, example, _ = rebuilt
+    table = tokenizer.phoneme_tokenizer.phoneme_table
+    labels = phon_targets_of(example)
+    pad_feature = baseline["vocab"]["phon_pad_id"]
+    # One class per feature column but [PAD], and the [PAD] id throughout an unscored row.
+    features = table.multihot[labels][..., :pad_feature].long()
+    features[labels == table.row_index["[PAD]"]] = pad_feature
+
     expected, held = recoded_targets(baseline["tok"]["phon_targets"])
     assert held == RECODED_POSITIONS
-    assert torch.equal(phon_targets_of(example), expected)
+    assert torch.equal(features, expected)
 
 
 def test_an_input_without_phonology_generates_on_the_pathway_the_stand_in_served(baseline, rebuilt):
@@ -341,7 +387,7 @@ def test_an_input_without_phonology_generates_on_the_pathway_the_stand_in_served
     tokenizer, example, model = rebuilt
     recorded = baseline["placeholder_phon"]
     rows = len(baseline["words"])
-    pad_feature = (tokenizer.phon_pad_id,)
+    pad_feature = (baseline["vocab"]["phon_pad_id"],)
     for side in ("enc", "dec"):
         assert recorded[f"{side}_features"] == [[pad_feature]] * rows
         assert recorded[f"{side}_pad_mask"].shape == (rows, 1)
@@ -357,17 +403,13 @@ def test_an_input_without_phonology_generates_on_the_pathway_the_stand_in_served
 
     assert_same_form(result.global_encoding, expected["global_encoding"], "global_encoding")
     assert torch.equal(result.global_encoding, both.global_encoding)
-    assert canon_features(result.phon_tokens, tokenizer) == canon_features(
-        both.phon_tokens, tokenizer
+    assert torch.equal(result.phon_tokens, both.phon_tokens)
+    assert [len(row) for row in result.phon_probs] == [len(row) for row in both.phon_probs]
+    assert all(
+        torch.equal(a, b)
+        for row, other in zip(result.phon_probs, both.phon_probs, strict=True)
+        for a, b in zip(row, other, strict=True)
     )
-    for field in ("phon_probs", "phon_vecs"):
-        ours, theirs = getattr(result, field), getattr(both, field)
-        assert [len(row) for row in ours] == [len(row) for row in theirs], field
-        assert all(
-            torch.equal(a, b)
-            for row, other in zip(ours, theirs, strict=True)
-            for a, b in zip(row, other, strict=True)
-        ), field
     assert result.orth_tokens is None and "orth_tokens" not in expected
 
 
@@ -433,27 +475,36 @@ def test_the_recorded_position_gradient_has_no_parameter_left_to_reach(baseline,
 @pytest.mark.parametrize("pathway", ["o2p", "p2o", "p2p", "op2op"])
 def test_forward_logits_have_the_recorded_form(baseline, rebuilt, pathway):
     """Superseded in part; see this module's docstring. The values moved with the weights.
-    Which outputs the pathway returns, and the shape and dtype of each, still hold."""
-    _, example, model = rebuilt
+    Which outputs the pathway returns still holds, and so do the shape and dtype of the
+    orthographic ones. A phonological output keeps the recorded batch size, sequence
+    length and dtype, and holds a distribution over the table's rows at each position."""
+    tokenizer, example, model = rebuilt
     with torch.no_grad():
         actual = run_forward(model, example, pathway)
     expected = baseline["logits"][pathway]
     assert set(actual) == set(expected), f"{pathway} output keys changed"
     for key, want in expected.items():
-        assert_same_form(actual[key], want, f"{pathway}/{key}")
+        if key == "orth":
+            assert_same_form(actual[key], want, f"{pathway}/{key}")
+            continue
+        words, _, length, _ = want.shape
+        rows = tokenizer.phoneme_tokenizer.phoneme_table.num_rows
+        assert actual[key].shape == (words, rows, length), f"{pathway}/{key} shape"
+        assert actual[key].dtype == want.dtype, f"{pathway}/{key} dtype"
+        totals = actual[key].exp().sum(dim=1)
+        assert torch.allclose(totals, torch.ones_like(totals), atol=1e-5), f"{pathway}/{key}"
 
 
 @pytest.mark.parametrize("pathway", ["o2p", "p2o", "p2p", "op2op", "o2o"])
 def test_generation_fills_the_recorded_fields(baseline, rebuilt, pathway):
     """Superseded in part; see this module's docstring. The generated values moved with
     the weights. What still holds of each recorded field is asserted: that the pathway
-    fills it and no other, its dtype, its row count and vector widths, that every id lies
-    in its vocabulary, and that every sequence has the recorded length.
+    fills it and no other, its dtype and its row count, that every id lies in its
+    vocabulary, and for orthography its vector widths and the recorded length.
 
-    The lengths are equal because the two models end their rows alike, which is a fact
-    about these weights and not a rule. Given the recorded cap, no orthographic row of
-    either ends before it, and every phonological row of either ends on its first step.
-    Measured 2026-11-24 on CPU."""
+    The orthographic lengths are equal because the two models end their rows alike, which
+    is a fact about these weights and not a rule: given the recorded cap, no orthographic
+    row of either ends before it. Measured 2026-11-24 on CPU."""
     tokenizer, example, model = rebuilt
     words = len(baseline["words"])
     cap = recorded_cap(baseline)
@@ -484,21 +535,22 @@ def test_generation_fills_the_recorded_fields(baseline, rebuilt, pathway):
         assert result.orth_tokens is None and result.orth_probs is None
 
     if "phon_tokens" in expected:
-        assert result.phon_tokens is not None
-        tokens = canon_features(result.phon_tokens, tokenizer)
-        assert len(tokens) == len(result.phon_probs) == len(result.phon_vecs) == words
-        for row, recorded_row in zip(tokens, expected["phon_tokens"], strict=True):
-            assert row[0] == recorded_row[0] == (vocab["phon_bos_id"],)
-            assert len(row) == len(recorded_row)
-            assert all(0 <= feature < vocab["phon_vocab_size"] for p in row for feature in p)
-        for field in ("phon_probs", "phon_vecs"):
-            recorded = expected[field]
-            for row, tokens_row in zip(getattr(result, field), tokens, strict=True):
-                assert len(row) == len(tokens_row) - 1, f"{pathway}/{field} length"
-                assert {step.shape for step in row} == {recorded.shape[2:]}, f"{pathway}/{field}"
-                assert {step.dtype for step in row} == {recorded.dtype}, f"{pathway}/{field}"
-        vecs = torch.stack([step for row in result.phon_vecs for step in row])
-        assert bool(((vecs == 0) | (vecs == 1)).all()), f"{pathway}/phon_vecs is not binary"
+        recorded_probs, recorded_vecs = expected["phon_probs"], expected["phon_vecs"]
+        bos = (vocab["phon_bos_id"],)
+        # The recording says one thing three ways, so reading one of them drops nothing.
+        assert torch.equal(recorded_vecs.bool(), recorded_probs > 0.5)
+        for row, recorded_row in enumerate(expected["phon_tokens"]):
+            on = tuple(recorded_vecs[row, 0].nonzero().flatten().tolist())
+            assert [tuple(p) for p in recorded_row] == [bos, on or (vocab["phon_pad_id"],)]
+
+        table = tokenizer.phoneme_tokenizer.phoneme_table
+        assert result.phon_tokens is not None and result.phon_probs is not None
+        assert result.phon_tokens.shape[0] == len(result.phon_probs) == words
+        assert canon_features(result.phon_tokens[:, :1], tokenizer) == [[bos]] * words
+        assert int(result.phon_tokens.min()) >= 0
+        assert int(result.phon_tokens.max()) < table.num_rows
+        steps = [step for row in result.phon_probs for step in row]
+        assert {step.shape for step in steps} == {(table.num_rows,)}
+        assert {step.dtype for step in steps} == {recorded_probs.dtype}
     else:
-        assert result.phon_tokens is None
-        assert result.phon_probs is None and result.phon_vecs is None
+        assert result.phon_tokens is None and result.phon_probs is None

@@ -1,7 +1,7 @@
 """Rewrite the feature table in BRIDGE-Models.drawio's output boxes from the live feature table.
 
-The table in each page's "Phonology (features)" box shows the decoder's training targets for
-"cat": which phonetic features are on at each position. `tests/test_diagram.py` checks it
+The table in each page's "Phonology (features)" box shows the decoder's labels for "cat":
+its phonemes and then [EOS], and which phonetic features each has. `tests/test_diagram.py` checks it
 against `bridge/core/phonreps.csv` and fails when they disagree, so after editing the CSV run
 
     uv run python tests/fixtures/sync_diagram_table.py
@@ -22,7 +22,7 @@ from xml.sax.saxutils import escape
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
-from tests.test_diagram import DIAGRAM, cat_targets  # noqa: E402
+from tests.test_diagram import DIAGRAM, HOW_A_LABEL_IS_CHOSEN, cat_targets  # noqa: E402
 
 FONT = "fontFamily=Times New Roman;"
 ON, MUTED, OFF_DIGIT = "#1B5E20", "#5F6F5F", "#9AA79A"
@@ -102,9 +102,8 @@ def table_cells(prefix: str, group: str, fade: str) -> list[str]:
         bold=False,
         color=MUTED,
     )
-    text(
-        2, y + 24, 86, 14, "each column &isin; {0,1}<sup>35</sup>", size=7, bold=False, color=MUTED
-    )
+    first, second = HOW_A_LABEL_IS_CHOSEN.split(", ")
+    text(2, y + 24, 86, 30, f"{first},<br>{second}", size=7, bold=False, color=MUTED)
     return cells
 
 

@@ -62,17 +62,17 @@ class TestConfigDrivesArchitecture:
         live flat on the config or nested under a sub-object)."""
         model = _build_test_model()
         for field, token in (
-            ("phon_eos_id", "[EOS]"),
-            ("phon_pad_id", "[PAD]"),
-            ("phon_bos_id", "[BOS]"),
+            ("phon_eos_row", "[EOS]"),
+            ("phon_pad_row", "[PAD]"),
+            ("phon_bos_row", "[BOS]"),
         ):
-            assert _find_in_pydantic(model.model_config, field) == PHONEME_TABLE.feature_of(token)
+            assert _find_in_pydantic(model.model_config, field) == PHONEME_TABLE.row_index[token]
 
     def test_special_token_ids_must_match_the_phoneme_table(self):
-        """Ids are not free: generation indexes the feature space with them directly, so a
+        """Ids are not free: generation indexes the table's rows with them directly, so a
         wrong-but-in-range id silently produces the wrong phoneme rather than an error."""
-        with pytest.raises(ValueError, match="special-token ids disagree"):
-            _build_test_model(phon_bos_id=PHONEME_TABLE.feature_of("[EOS]"))
+        with pytest.raises(ValueError, match="special-token rows disagree"):
+            _build_test_model(phon_bos_row=PHONEME_TABLE.row_index["[EOS]"])
 
 
 def test_every_pathway_trains(words_dataset, make_pipeline):

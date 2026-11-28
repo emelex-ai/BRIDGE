@@ -12,8 +12,12 @@ import re
 import pandas as pd
 import torch
 
-from bridge.core.phonreps import SPECIAL_TOKENS, load_phoneme_table, row_normalize
-from bridge.domain.tokenizer.phoneme_tokenizer import PhonemeTokenizer
+from bridge.core.phonreps import (
+    PREDICTED_SPECIAL_TOKENS,
+    SPECIAL_TOKENS,
+    load_phoneme_table,
+    row_normalize,
+)
 from bridge.utils import get_project_root
 
 
@@ -218,12 +222,24 @@ def test_special_tokens_occupy_the_documented_columns():
     assert table.feature_of("[PAD]") == table.vocab_size - 1
 
 
-def test_the_tokenizer_reports_the_tables_special_token_columns():
-    """The tokenizer's public ids must be the table's, since the model indexes with both."""
+def test_output_slot_places_the_phonemes_then_the_predicted_special_tokens():
+    """Oracle: the layout written out by hand. The decoder scores the 93 phonemes, then
+    ``[EOS]``, ``[UNK]`` and ``[SPC]``. ``[BOS]`` and ``[PAD]`` are never labels, and hold
+    the slot past the last."""
     table = load_phoneme_table()
-    assert PhonemeTokenizer().special_token_dims == {
-        token: table.feature_of(token) for token in SPECIAL_TOKENS
-    }
+    slot = {name: int(table.output_slot[row]) for name, row in table.row_index.items()}
+
+    assert [slot[name] for name in table.phonemes] == list(range(93))
+    assert (slot["[EOS]"], slot["[UNK]"], slot["[SPC]"]) == (93, 94, 95)
+    assert slot["[BOS]"] == slot["[PAD]"] == 96
+    assert PREDICTED_SPECIAL_TOKENS == ("[EOS]", "[UNK]", "[SPC]")
+
+    # Slot i is row i of `phonetic_features`, which is how a slot's score is built.
+    for name in ("K", "AE1", "_", "_RR_"):
+        row = table.row_index[name]
+        assert torch.equal(
+            table.phonetic_features[slot[name]], table.multihot[row, : table.base_dim]
+        ), name
 
 
 def test_features_of_inverts_the_multi_hot_encoding():

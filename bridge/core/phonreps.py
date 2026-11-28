@@ -2,8 +2,8 @@
 
 `bridge/core/phonreps.csv` maps each phoneme to a binary feature vector. The names are
 ARPAbet's, and the Spanish lexicon's own for the seven sounds ARPAbet lacks. Both the
-tokenizer (to encode words) and the model (to embed phonemes, and to score closest-phoneme
-metrics) need it, and neither owns it. It is configuration of the feature scheme, not
+tokenizer (to encode words) and the model (to embed phonemes, and to choose among them)
+need it, and neither owns it. It is configuration of the feature scheme, not
 state of any tokenizer.
 """
 
@@ -29,18 +29,16 @@ SPECIAL_TOKENS: tuple[str, ...] = ("[BOS]", "[EOS]", "[UNK]", "[SPC]", "[PAD]")
 # Row ids are held outside this module: in batches a caller keeps, and as literals in tests.
 _FIRST_SPECIAL_ROW = 86
 
-# `[PAD]` occupies the final feature column, and three places rely on it: the tokenizer
-# drops that column to build loss targets, the decoder head is sized to match, and
-# `phono_sample` widens a sampled vector by one column to reach it.
-assert SPECIAL_TOKENS[-1] == "[PAD]", "[PAD] must remain the last special token"
+# The special tokens a label can hold, so the ones the decoder chooses between beside "a
+# phoneme". `[BOS]` only opens a row, and `[PAD]` marks a position that is not scored.
+PREDICTED_SPECIAL_TOKENS: tuple[str, ...] = ("[EOS]", "[UNK]", "[SPC]")
 
 
 def row_normalize(multihot: torch.Tensor) -> torch.Tensor:
     """Scale each row of a non-negative tensor to sum to 1, so ``x @ W`` averages.
 
-    An all-zero row stays zero instead of becoming NaN, which both callers need:
-    ``phonreps.csv`` contains one featureless phoneme (``'_'``), and generation can sample
-    an all-off feature vector. Only that case is special-cased, so a row of fractional
+    An all-zero row stays zero instead of becoming NaN: ``phonreps.csv`` contains one
+    featureless phoneme (``'_'``). Only that case is special-cased, so a row of fractional
     weights still normalizes rather than being left scaled down.
     """
     totals = multihot.sum(-1, keepdim=True)
@@ -54,9 +52,10 @@ class PhonemeTable:
     BRIDGE uses two distinct integer spaces for phonology, and confusing them is the
     easiest way to break this code:
 
-    * **row space** (``0 .. num_rows-1``): *which phoneme*. Model inputs index this.
-    * **feature space** (``0 .. vocab_size-1``): *which phonetic feature*. Model outputs,
-      sampling, and ``VocabSpec.phon_*_id`` live here.
+    * **row space** (``0 .. num_rows-1``): *which phoneme*. Every id the tokenizer emits,
+      every label and every generated token is one of these.
+    * **feature space** (``0 .. vocab_size-1``): *which phonetic feature*. The columns of
+      this table and the rows of the model's phonological embedding.
 
     ``multihot[r, f]`` is 1 when phoneme ``r`` has feature ``f``, the bridge between them.
 
@@ -100,9 +99,9 @@ class PhonemeTable:
     def phonetic_features(self) -> torch.Tensor:
         """The real phonemes' feature vectors, without the special-token rows or columns.
 
-        The ``(phonemes, base_dim)`` block that closest-phoneme distance metrics compare
-        against. Row ``i`` is ``phonemes[i]``, which is not table row ``i`` past the special
-        tokens. Shared between callers, so treat it as read-only.
+        The ``(phonemes, base_dim)`` block the decoder scores phonemes through. Row ``i`` is
+        ``phonemes[i]``, which is not table row ``i`` past the special tokens. Shared
+        between callers, so treat it as read-only.
         """
         rows = [self.row_index[phoneme] for phoneme in self.phonemes]
         return self.multihot[rows, : self.base_dim]
@@ -111,6 +110,21 @@ class PhonemeTable:
     def phonemes(self) -> list[str]:
         """The real phonemes, in table order, excluding special tokens."""
         return [name for name in self.row_index if name not in SPECIAL_TOKENS]
+
+    @functools.cached_property
+    def output_slot(self) -> torch.Tensor:
+        """Where each row sits among what the phonological decoder scores, ``(num_rows,)``.
+
+        The decoder scores :attr:`phonemes`, in that order, then
+        :data:`PREDICTED_SPECIAL_TOKENS`. A row it never writes holds the slot one past
+        those. Shared between callers, so treat it as read-only.
+        """
+        scored = [*self.phonemes, *PREDICTED_SPECIAL_TOKENS]
+        slots = torch.full((self.num_rows,), len(scored), device=self.multihot.device)
+        slots[[self.row_index[name] for name in scored]] = torch.arange(
+            len(scored), device=self.multihot.device
+        )
+        return slots
 
     def row_of(self, phoneme: str) -> int:
         """Row id for ``phoneme``, falling back to ``[UNK]`` for unknown phonemes."""
@@ -129,7 +143,7 @@ def load_phoneme_table(device: torch.device | str = "cpu") -> PhonemeTable:
     """Build the phoneme -> feature multi-hot table from ``phonreps.csv``.
 
     Special tokens occupy one dedicated feature each, appended after the phonetic
-    features, matching ``PhonemeTokenizer.special_token_dims``.
+    features.
 
     Cached per device: the CSV is immutable configuration and every tokenizer and model
     wants the same table. The returned table is therefore shared, so treat it as read-only.

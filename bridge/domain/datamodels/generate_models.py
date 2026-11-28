@@ -1,4 +1,3 @@
-from collections.abc import Callable
 from typing import Annotated
 
 import torch
@@ -17,18 +16,16 @@ def validate_global_encoding(v: torch.Tensor) -> torch.Tensor:
     return v
 
 
-def validate_nested_tensors(
-    v: list[list[torch.Tensor]] | None,
-    name: str,
-    element_check: Callable[[torch.Tensor, str], None] | None = None,
+def validate_probabilities(
+    v: list[list[torch.Tensor]] | None, name: str
 ) -> list[list[torch.Tensor]] | None:
-    """Validate a ``list[list[Tensor]]`` of per-step, per-batch 1-D tensors.
+    """Validate a ``list[list[Tensor]]`` holding one distribution per row, per step.
 
-    The structural walk is plain Python and costs nothing. ``element_check`` is numeric,
-    so it runs **once** over every row stacked together rather than per tensor: at batch
-    x steps the per-tensor form is thousands of whole-tensor reductions, each a device
-    sync, and it dominated ``generate()`` on CUDA. The trade is that a numeric failure
-    names the field rather than the offending ``[batch][step]``.
+    The structural walk is plain Python and costs nothing. The numeric check runs **once**
+    over every distribution stacked together rather than per tensor: at batch x steps the
+    per-tensor form is thousands of whole-tensor reductions, each a device sync, and it
+    dominated ``generate()`` on CUDA. The trade is that a numeric failure names the field
+    rather than the offending ``[batch][step]``.
     """
     if v is None:
         return None
@@ -44,12 +41,6 @@ def validate_nested_tensors(
                 raise ValueError(f"{label} must be a tensor")
             if tensor.dim() != 1:
                 raise ValueError(f"{label} must be 1-dimensional")
-            if element_check is None:
-                # No numeric check means no stack, and nothing to agree on. `phon_tokens`
-                # is this case, and its rows are genuinely ragged: they hold each
-                # position's active feature indices, and phonemes differ in how many they
-                # have.
-                continue
             # Width and device are tensor metadata, so agreeing on them here is free, and
             # it keeps a mismatch inside pydantic. The stack below would otherwise raise a
             # bare RuntimeError straight past the validator.
@@ -60,44 +51,36 @@ def validate_nested_tensors(
             elif tensor.device != stackable[1]:
                 raise ValueError(f"{label} is on device {tensor.device}, expected {stackable[1]}")
 
-    if stackable is not None and element_check is not None:
-        element_check(torch.stack([tensor for sequence in v for tensor in sequence]), name)
+    if stackable is not None:
+        check_is_distribution(torch.stack([tensor for sequence in v for tensor in sequence]), name)
 
     return v
 
 
 def check_is_distribution(rows: torch.Tensor, name: str) -> None:
     sums = rows.sum(-1)
-    # `atol=1e-5` is a float32 tolerance. A half-precision model's sums fail it, so such a
-    # model cannot generate orthography. Issue #233.
-    if not torch.allclose(sums, torch.ones_like(sums), atol=1e-5):
+    # Scaled to the dtype: a fixed float32 tolerance refuses every half-precision model.
+    # A softmax row sums to within 7 epsilons of 1 in float16, bfloat16, float32 and
+    # float64, on CPU and CUDA (docs/decisions/0019).
+    atol = 64 * torch.finfo(rows.dtype).eps
+    if not torch.allclose(sums, torch.ones_like(sums), rtol=0, atol=atol):
         raise ValueError(f"{name} probabilities must sum to 1")
     if torch.any(rows < 0) or torch.any(rows > 1):
         raise ValueError(f"{name} probabilities must be between 0 and 1")
 
 
-def check_in_unit_range(rows: torch.Tensor, name: str) -> None:
-    if torch.any(rows < 0) or torch.any(rows > 1):
-        raise ValueError(f"{name} probabilities must be between 0 and 1")
-
-
-def check_is_binary(rows: torch.Tensor, name: str) -> None:
-    if not torch.all((rows == 0) | (rows == 1)):
-        raise ValueError(f"{name} must contain only binary values")
-
-
-def validate_orthographic_tokens(v: torch.Tensor | None) -> torch.Tensor | None:
+def validate_tokens(v: torch.Tensor | None, name: str) -> torch.Tensor | None:
     if v is None:
         return None
 
     if not isinstance(v, torch.Tensor):
-        raise ValueError("orth_tokens must be a torch.Tensor")
+        raise ValueError(f"{name} must be a torch.Tensor")
     if v.dim() != 2:
-        raise ValueError("orth_tokens must be 2-dimensional (batch × sequence)")
+        raise ValueError(f"{name} must be 2-dimensional (batch × sequence)")
     if v.dtype not in [torch.long, torch.int]:
-        raise ValueError("orth_tokens must have dtype torch.long or torch.int")
+        raise ValueError(f"{name} must have dtype torch.long or torch.int")
     if torch.any(v < 0):
-        raise ValueError("orth_tokens cannot contain negative indices")
+        raise ValueError(f"{name} cannot contain negative indices")
 
     return v
 
@@ -106,16 +89,16 @@ class GenerationOutput(BaseModel):
     """What ``Model.generate`` returns, on every pathway.
 
     The fields of a modality the pathway does not write are ``None``. The nested lists
-    are indexed ``[row][step]`` and are ragged: rows finish at different lengths.
+    are indexed ``[row][step]`` and are ragged: rows finish at different lengths. Both
+    modalities have the same form, and both include the start the decoder was given.
 
     Attributes:
         global_encoding: ``(batch, d_embedding, d_model)``, the global memory the
             decoders read.
         orth_probs: one distribution over the orthographic vocabulary per step.
-        orth_tokens: ``(batch, sequence)`` character ids, the start included.
-        phon_probs: one independent probability per feature per step.
-        phon_vecs: the binary feature vector sampled at each step.
-        phon_tokens: the active feature indices of each position, in feature space.
+        orth_tokens: ``(batch, sequence)`` character ids.
+        phon_probs: one distribution over the rows of the phoneme table per step.
+        phon_tokens: ``(batch, sequence)`` phoneme row ids.
     """
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
@@ -124,61 +107,36 @@ class GenerationOutput(BaseModel):
     orth_probs: list[list[torch.Tensor]] | None = None
     orth_tokens: torch.Tensor | None = None
     phon_probs: list[list[torch.Tensor]] | None = None
-    phon_vecs: list[list[torch.Tensor]] | None = None
-    # One entry longer than phon_probs/phon_vecs: it includes the [BOS] seed position,
-    # which was never sampled and so has no probability or vector of its own.
-    phon_tokens: list[list[torch.Tensor]] | None = None
+    phon_tokens: torch.Tensor | None = None
 
     @model_validator(mode="after")
     def validate_structure(self) -> "GenerationOutput":
         validate_global_encoding(self.global_encoding)
-        validate_orthographic_tokens(self.orth_tokens)
-        # Orthographic steps are a softmax over the vocabulary; phonological steps are
-        # independent per-feature probabilities, so only the former must sum to 1.
-        validate_nested_tensors(self.orth_probs, "orth_probs", check_is_distribution)
-        validate_nested_tensors(self.phon_probs, "phon_probs", check_in_unit_range)
-        validate_nested_tensors(self.phon_vecs, "phon_vecs", check_is_binary)
-        validate_nested_tensors(self.phon_tokens, "phon_tokens")
-
         batch_size = self.global_encoding.size(0)
-
-        if self.orth_probs is not None and len(self.orth_probs) != batch_size:
-            raise ValueError("orth_probs batch size mismatch")
-        if self.orth_tokens is not None and self.orth_tokens.size(0) != batch_size:
-            raise ValueError("orth_tokens batch size mismatch")
-
-        for name, field in [
-            ("phon_probs", self.phon_probs),
-            ("phon_vecs", self.phon_vecs),
-            ("phon_tokens", self.phon_tokens),
-        ]:
-            if field is not None and len(field) != batch_size:
-                raise ValueError(f"{name} batch size mismatch")
-
-        if (self.orth_probs is None) != (self.orth_tokens is None):
-            raise ValueError(
-                "orth_probs and orth_tokens must either both be present or both be None"
-            )
-
-        phon_fields = [self.phon_probs, self.phon_vecs, self.phon_tokens]
-        if any(f is not None for f in phon_fields) and not all(f is not None for f in phon_fields):
-            raise ValueError(
-                "All phonological components (probs, vecs, tokens) must be present if any are"
-            )
-
-        has_orth = self.orth_tokens is not None
-        has_phon = self.phon_tokens is not None
-        if not (has_orth or has_phon):
-            raise ValueError("At least one modality (orthographic or phonological) must be present")
-
         devices = {self.global_encoding.device}
-        if self.orth_tokens is not None:
-            devices.add(self.orth_tokens.device)
-        if self.orth_probs is not None:
-            devices.update(prob.device for probs in self.orth_probs for prob in probs)
-        for field in [self.phon_probs, self.phon_vecs, self.phon_tokens]:
-            if field is not None:
-                devices.update(t.device for seq in field for t in seq)
+
+        for modality, probs, tokens in (
+            ("orth", self.orth_probs, self.orth_tokens),
+            ("phon", self.phon_probs, self.phon_tokens),
+        ):
+            validate_tokens(tokens, f"{modality}_tokens")
+            validate_probabilities(probs, f"{modality}_probs")
+            if (probs is None) != (tokens is None):
+                raise ValueError(
+                    f"{modality}_probs and {modality}_tokens must either both be present or "
+                    "both be None"
+                )
+            if probs is None or tokens is None:
+                continue
+            if len(probs) != batch_size:
+                raise ValueError(f"{modality}_probs batch size mismatch")
+            if tokens.size(0) != batch_size:
+                raise ValueError(f"{modality}_tokens batch size mismatch")
+            devices.add(tokens.device)
+            devices.update(step.device for row in probs for step in row)
+
+        if self.orth_tokens is None and self.phon_tokens is None:
+            raise ValueError("At least one modality (orthographic or phonological) must be present")
         if len(devices) > 1:
             raise ValueError("All tensors must be on the same device")
 

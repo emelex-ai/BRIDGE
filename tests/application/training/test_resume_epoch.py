@@ -187,8 +187,8 @@ def test_a_checkpoint_of_another_model_is_refused_by_name_and_the_model_left_alo
     counts, worked out by hand.
 
     The checkpoint holds two tables of position embeddings, which this model has no place
-    for, and lacks ``global_embedding``, which it has. That is 2 of the checkpoint's 168
-    tensors and 1 of the model's 167. The error gives both counts and names the first of
+    for, and lacks ``global_embedding``, which it has. That is 2 of the checkpoint's 170
+    tensors and 1 of the model's 169. The error gives both counts and names the first of
     each, in a message short enough to read.
 
     The refusal comes before any weight is copied. ``linear_orthography_decoder.weight``
@@ -216,8 +216,8 @@ def test_a_checkpoint_of_another_model_is_refused_by_name_and_the_model_left_alo
     message = str(raised.value)
     assert message == (
         f"{bad} does not hold this model's weights. Tensors in it with no place in the "
-        "model: 2 of 168, the first 'orth_position_embedding.weight'. Tensors of the model "
-        "missing from it: 1 of 167, the first 'global_embedding'."
+        "model: 2 of 170, the first 'orth_position_embedding.weight'. Tensors of the model "
+        "missing from it: 1 of 169, the first 'global_embedding'."
     )
     assert torch.equal(pipeline.model.state_dict()[shared], before)
     assert pipeline.start_epoch == 0
@@ -229,10 +229,10 @@ def test_a_checkpoint_of_another_model_is_refused_by_name_and_the_model_left_alo
 @pytest.mark.parametrize(
     ("fault", "expected"),
     [
-        ("left over", "Tensors in it with no place in the model: 1 of 168, the first 'extra'."),
+        ("left over", "Tensors in it with no place in the model: 1 of 170, the first 'extra'."),
         (
             "missing",
-            "Tensors of the model missing from it: 1 of 167, the first 'global_embedding'.",
+            "Tensors of the model missing from it: 1 of 169, the first 'global_embedding'.",
         ),
     ],
     ids=["left_over", "missing"],
@@ -281,7 +281,7 @@ def test_a_checkpoint_of_another_shape_is_refused_and_no_tensor_is_overwritten(
         pipeline.load_model(bad)
 
     assert str(raised.value) == (
-        f"{bad} does not hold this model's weights. Tensors of another shape: 1 of 167, "
+        f"{bad} does not hold this model's weights. Tensors of another shape: 1 of 169, "
         "the first 'global_embedding', (1, 1, 32) where the model has (1, 2, 32)."
     )
     assert overwritten(pipeline.model, before) == 0

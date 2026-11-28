@@ -22,8 +22,8 @@ TEST_VOCAB = VocabSpec(
     orth_eos_id=1,
     # This invented vocabulary has no language tokens.
     orth_language_ids=(),
-    phon_pad_id=PHONEME_TABLE.feature_of("[PAD]"),
-    phon_bos_id=PHONEME_TABLE.feature_of("[BOS]"),
-    phon_eos_id=PHONEME_TABLE.feature_of("[EOS]"),
+    phon_pad_row=PHONEME_TABLE.row_index["[PAD]"],
+    phon_bos_row=PHONEME_TABLE.row_index["[BOS]"],
+    phon_eos_row=PHONEME_TABLE.row_index["[EOS]"],
     phon_table_fingerprint=PHONEME_TABLE.fingerprint,
 )

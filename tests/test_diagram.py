@@ -739,29 +739,36 @@ def global_residual_problems(path: Path = DIAGRAM) -> list[str]:
     return problems
 
 
+# What the output box says under its table. A phoneme's column is its features, since the
+# decoder chooses a phoneme through them; [EOS] has none, since it is chosen as a kind.
+HOW_A_LABEL_IS_CHOSEN = "a phoneme is chosen through its features, EOS as a kind of token"
+
+
 @cache
 def cat_targets() -> tuple[list[str], list[str], list[list[int]]]:
-    """Feature names in output-column order, the phonemes of the first target word, "cat",
-    plus [EOS], and the decoder's training targets for them, all from the live feature
-    table and tokenizer."""
+    """The names of the phonetic features, the labels of the first target word, "cat",
+    which are its phonemes and then [EOS], and the phonetic features of each label, all
+    from the live feature table and tokenizer. A special token has no phonetic feature:
+    the decoder chooses it as a kind of token, not through the features."""
     header = next(csv.reader(open(ROOT / "bridge" / "core" / "phonreps.csv")))[1:]
-    names = [h.lstrip("#") for h in header] + list(SPECIAL_TOKENS[:-1])  # [PAD] is not predicted
+    names = [h.lstrip("#") for h in header]
     table = load_phoneme_table()
     by_row = {row: phoneme for phoneme, row in table.row_index.items()}
-    phon = BridgeTokenizer().encode_target(TARGET_WORDS[:1]).phon
-    ids = [int(r) for r in phon.ids[0]]
-    phonemes = [by_row[r] for r in ids if by_row[r] not in SPECIAL_TOKENS] + ["[EOS]"]
-    targets = phon.labels[0, : len(phonemes)].tolist()
-    assert all(len(t) == len(names) for t in targets), "feature names and target width disagree"
+    labels = BridgeTokenizer().encode_target(TARGET_WORDS[:1]).phon.labels[0].tolist()
+    phonemes = [by_row[row] for row in labels]
+    assert phonemes[-1] == "[EOS]" and not set(phonemes[:-1]) & set(SPECIAL_TOKENS)
+    targets = table.multihot[labels, : table.base_dim].long().tolist()
     return names, phonemes, targets
 
 
 def output_table_problems(path: Path = DIAGRAM) -> list[str]:
-    """The output box's feature table states the real decoder targets for "cat".
+    """The output box's feature table states the real decoder labels for "cat".
 
-    Columns are its phonemes plus [EOS]; rows are exactly the features on in any of them, in
-    table order; every 0/1 is the training target; the remainder is counted; and the table
-    fades with its box. An edit to phonreps.csv that changes any of this fails here."""
+    Columns are its phonemes plus [EOS]; rows are exactly the phonetic features on in any of
+    them, in table order; every 0/1 is whether the label's row of the phoneme table has the
+    feature; the remainder is counted; a line says how each kind of label is chosen; and
+    the table fades with its box. An edit to phonreps.csv that changes any of this fails
+    here."""
     names, phonemes, targets = cat_targets()
 
     def short(name: str) -> str:
@@ -811,6 +818,8 @@ def output_table_problems(path: Path = DIAGRAM) -> list[str]:
         rest = len(names) - len(want_rows)
         if not any(f"+ {rest} more features" in t for t in texts.values()):
             problems.append(f"{name}: no '+ {rest} more features' line")
+        if not any(HOW_A_LABEL_IS_CHOSEN in t for t in texts.values()):
+            problems.append(f"{name}: no line reading {HOW_A_LABEL_IS_CHOSEN!r}")
         wrong_fade = [c for c in texts if faded(page.cells[c]) != faded(box)]
         if wrong_fade:
             problems.append(f"{name}: {len(wrong_fade)} table cells fade differently from the box")

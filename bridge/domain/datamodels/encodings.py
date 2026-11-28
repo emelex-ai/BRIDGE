@@ -82,9 +82,8 @@ class Target:
     """What a decoder is fed and scored against: one modality of the target strings.
 
     ``ids`` and ``pad_mask`` are what the decoder is fed. ``labels[:, i]`` is what it must
-    emit after reading ``ids[:, : i + 1]``, so there is one label per decoder position.
-    Orthographic labels are ``(batch, sequence)`` character ids. Phonological labels are
-    ``(batch, sequence, features)``, one class per phonetic feature, in feature space.
+    emit after reading ``ids[:, : i + 1]``, so there is one label per decoder position, an
+    id in the space the ids are in.
     """
 
     ids: torch.Tensor
@@ -100,7 +99,7 @@ class Target:
         # The loss takes int64 class indices and no other integer type.
         if self.labels.dtype != torch.long:
             raise ValueError(f"Target labels must have dtype torch.long, got {self.labels.dtype}")
-        if self.labels.shape[:2] != self.ids.shape:
+        if self.labels.shape != self.ids.shape:
             raise ValueError(
                 f"Shape mismatch: Target labels are {tuple(self.labels.shape)}, which is not "
                 f"one label per decoder position; ids are {tuple(self.ids.shape)}"
@@ -174,22 +173,19 @@ class BridgeInput:
         return next(iter(self._carried().values())).ids.size(0)
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, kw_only=True)
 class BridgeTarget:
-    """What the decoders are fed and scored against: the target strings in each modality."""
+    """What the decoders are fed and scored against: the target strings in each modality.
+
+    Each modality is passed by name: both are ``Target``, of one shape, so the name is all
+    that says which one a tensor is.
+    """
 
     orth: Target
     phon: Target
 
     def __post_init__(self) -> None:
         _check_modalities("BridgeTarget", Target, {"orth": self.orth, "phon": self.phon})
-        # Also what tells the two modalities apart, so swapped ones cannot pass.
-        for modality, target, rank in (("orth", self.orth, 2), ("phon", self.phon, 3)):
-            if target.labels.dim() != rank:
-                raise ValueError(
-                    f"BridgeTarget.{modality} labels must be {rank}-dimensional, got shape "
-                    f"{tuple(target.labels.shape)}"
-                )
 
     @property
     def device(self) -> torch.device:

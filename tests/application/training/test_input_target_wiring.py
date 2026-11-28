@@ -184,12 +184,15 @@ def hand_wired(model: Model, pathway: str, inputs, target) -> dict[str, torch.Te
 
 
 def hand_loss(logits: dict[str, torch.Tensor], target, vocab: VocabSpec) -> torch.Tensor:
-    """Cross entropy against the target's labels, phonology first, as the pipeline sums it."""
+    """The loss against the target's labels, phonology first, as the pipeline sums it.
+    Phonology comes back as log-probabilities, so its term takes them as they are."""
     cross_entropy = torch.nn.functional.cross_entropy
     terms = []
     if "phon" in logits:
         terms.append(
-            cross_entropy(logits["phon"], target.phon.labels, ignore_index=vocab.phon_pad_id)
+            torch.nn.functional.nll_loss(
+                logits["phon"], target.phon.labels, ignore_index=vocab.phon_pad_row
+            )
         )
     if "orth" in logits:
         terms.append(
@@ -198,16 +201,15 @@ def hand_loss(logits: dict[str, torch.Tensor], target, vocab: VocabSpec) -> torc
     return torch.stack(terms).sum()
 
 
-def hand_metrics(logits: dict[str, torch.Tensor], target, vocab: VocabSpec) -> dict:
+def hand_metrics(model: Model, logits: dict[str, torch.Tensor], target, vocab: VocabSpec) -> dict:
     """The metric helpers, each pinned analytically in its own file, on logits and labels
     picked by hand."""
     metrics: dict = {}
     if "phon" in logits:
         metrics |= calculate_phon_metrics(
-            logits,
+            model.choose_phon_rows(logits["phon"].transpose(1, 2)),
             target.phon.labels,
-            load_phoneme_table(device=target.phon.labels.device).phonetic_features,
-            phon_pad_id=vocab.phon_pad_id,
+            load_phoneme_table(device=target.phon.labels.device),
         )
     if "orth" in logits:
         metrics |= calculate_orth_metrics(
@@ -316,7 +318,7 @@ def test_the_pipeline_equals_model_forward_wired_by_hand_from_the_rows_own_strin
 
     evaluated = pipeline.evaluate(dataset, slice(0, len(dataset)))
     assert torch.equal(evaluated["loss"], hand_loss(reference, target, vocab))
-    expected = hand_metrics(reference, target, vocab)
+    expected = hand_metrics(model, reference, target, vocab)
     assert expected, "the pathway writes something, so it has metrics"
     assert {key: evaluated[key] for key in expected} == expected
     assert evaluated.keys() - expected.keys() <= {

@@ -1,6 +1,10 @@
 # 0009. A finished sequence emits padding, and only the accepted sequence is masked
 
-Status: Accepted
+Status: Accepted, amended by [0019](0019-the-phonological-decoder-chooses-a-kind-then-a-phoneme.md)
+
+> The rule holds. One loop now serves both modalities, and a finished phonological row
+> emits the `[PAD]` row id, where it emitted a feature vector with the `[PAD]` column on.
+> `phon_vecs` is gone. See 0019.
 Date: 2026-09-14
 
 ## Context

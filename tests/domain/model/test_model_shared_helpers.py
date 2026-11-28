@@ -131,12 +131,11 @@ def test_decode_orth_logit_shape(model):
     assert out.shape == (BATCH, VOCAB.orth_vocab_size, 5)
 
 
-def test_decode_phon_logit_shape(model):
+def test_decode_phon_scores_every_table_row_at_every_position(model):
     memory = torch.randn(BATCH, 1, D_MODEL)
     ids, mask = phon_inputs(seq=4)
     out = model._decode_phon(memory, ids, mask)
-    # (batch, {off,on}, seq, features)
-    assert out.shape == (BATCH, 2, 4, VOCAB.phon_vocab_size - 1)
+    assert out.shape == (BATCH, PHONEME_TABLE.num_rows, 4)
 
 
 def test_decoders_are_causal(model):
@@ -216,59 +215,6 @@ def test_o2p_and_p2p_share_the_phonological_decode(model):
     assert a["phon"].shape == b["phon"].shape
 
 
-def active_features(embedding_input: torch.Tensor) -> list[list[int]]:
-    """Decode phono_sample's embedding input back to per-row active feature indices."""
-    return [torch.nonzero(row).flatten().tolist() for row in embedding_input]
-
-
-def test_phono_sample_all_features_off_falls_back_to_pad(model):
-    """The empty-feature branch: a phoneme with no active feature decodes to [PAD]."""
-    probs = torch.zeros((BATCH, 2, VOCAB.phon_vocab_size - 1))
-    probs[:, 0, :] = 1.0
-    presence, embedding_input = model.phono_sample(probs, deterministic=True)
-    # `presence` is reported as sampled, all off, while the embedding input carries
-    # [PAD]. The two deliberately disagree here; `phon_vecs` records the former.
-    assert torch.equal(presence, torch.zeros_like(presence))
-    assert active_features(embedding_input) == [[VOCAB.phon_pad_id]] * BATCH
-
-
-def test_phono_sample_all_features_on(model):
-    probs = torch.zeros((BATCH, 2, VOCAB.phon_vocab_size - 1))
-    probs[:, 1, :] = 1.0
-    presence, embedding_input = model.phono_sample(probs, deterministic=True)
-    assert torch.equal(presence, torch.ones_like(presence))
-    assert active_features(embedding_input) == [list(range(VOCAB.phon_vocab_size - 1))] * BATCH
-
-
-def test_phono_sample_mixed_features(model):
-    probs = torch.zeros((BATCH, 2, VOCAB.phon_vocab_size - 1))
-    probs[:, 1, [1, 4]] = 1.0
-    _, embedding_input = model.phono_sample(probs, deterministic=True)
-    assert active_features(embedding_input) == [[1, 4]] * BATCH
-
-
-def test_phono_sample_only_one_row_empty(model):
-    """Per-row fallback: a row with features must not be overwritten by the PAD path."""
-    probs = torch.zeros((BATCH, 2, VOCAB.phon_vocab_size - 1))
-    probs[1, 1, [2, 3]] = 1.0
-    presence, embedding_input = model.phono_sample(probs, deterministic=True)
-    active = active_features(embedding_input)
-    assert active[0] == [VOCAB.phon_pad_id]
-    assert active[1] == [2, 3]
-    assert active[2] == [VOCAB.phon_pad_id]
-    # Only the embedding input gains [PAD]; the reported presence stays all-off.
-    assert not presence[0].any()
-    assert not presence[2].any()
-
-
-def test_phono_sample_embedding_input_is_one_column_wider_than_presence(model):
-    """[PAD] is never predicted, so it needs a column the decoder does not emit."""
-    probs = torch.zeros((BATCH, 2, VOCAB.phon_vocab_size - 1))
-    presence, embedding_input = model.phono_sample(probs, deterministic=True)
-    assert presence.shape == (BATCH, VOCAB.phon_vocab_size - 1)
-    assert embedding_input.shape == (BATCH, VOCAB.phon_vocab_size)
-
-
 def test_parameter_names_are_pinned():
     """A checkpoint is a ``state_dict``, so a parameter's name is part of what a saved file
     means. One key per kind of module is pinned here.
@@ -291,12 +237,13 @@ def test_parameter_names_are_pinned():
         "phonology_decoder.layers.0.self_attn.in_proj_weight",
         "phonology_decoder.layers.0.multihead_attn.in_proj_weight",
         "linear_orthography_decoder.weight",
-        "linear_phonology_decoder.weight",
+        "linear_phonology_kind.weight",
+        "linear_phonology_features.weight",
         "gp_multihead_attention.in_proj_weight",
         "pg_multihead_attention.in_proj_weight",
     ]:
         assert expected in keys, f"checkpoint key disappeared: {expected}"
-    assert len(keys) == 167
+    assert len(keys) == 169
     assert not [key for key in keys if "position" in key]
 
 
@@ -310,15 +257,16 @@ def test_a_state_dict_round_trips():
         assert torch.equal(va, vb)
 
 
-def test_the_phoneme_feature_table_stays_out_of_the_state_dict():
-    """``phon_feature_matrix`` is derived from ``phonreps.csv``, not learned.
+@pytest.mark.parametrize("name", ["phon_feature_matrix", "phonetic_features", "phon_output_slot"])
+def test_what_is_read_from_the_phoneme_table_stays_out_of_the_state_dict(name):
+    """These buffers are derived from ``phonreps.csv``, not learned.
 
-    It is registered ``persistent=False`` precisely so it never reaches a checkpoint: a
-    checkpoint holds what was learned, and this is read from the table.
+    Each is registered ``persistent=False`` precisely so it never reaches a checkpoint: a
+    checkpoint holds what was learned, and these are read from the table.
     """
     model = build()
-    assert "phon_feature_matrix" in dict(model.named_buffers())
-    assert "phon_feature_matrix" not in model.state_dict()
+    assert name in dict(model.named_buffers())
+    assert name not in model.state_dict()
 
 
 def test_a_saved_state_dict_loads_strictly():

@@ -1,6 +1,12 @@
 # 0005. Phonological metrics take the pad id as an argument, and every historical value is void
 
-Status: Accepted
+Status: Accepted, superseded in part by [0019](0019-the-phonological-decoder-chooses-a-kind-then-a-phoneme.md)
+
+> The mask this record fixed is gone, with the metrics it masked. The metrics score chosen
+> rows against row-id labels and read the `[PAD]` row from the table, so there is no pad
+> id to pass. `phon_feature_accuracy`, `phon_phoneme_wise_accuracy` and
+> `phon_word_accuracy` keep their names. The cosine, euclidean and closest-phoneme metrics
+> are gone, and so are the two fixtures this record measured on. See 0019.
 Date: 2026-08-30
 
 ## Context
