@@ -2,6 +2,7 @@ import functools
 import json
 import logging
 import os
+import re
 import unicodedata
 
 import torch
@@ -29,13 +30,21 @@ def _load_lexicon(directory: str, lang_codes: tuple[str, ...]) -> dict[str, dict
     return PhonemeTokenizer._read_multilingual_vocab(directory, lang_codes)
 
 
+# Marks that are written and not spoken: sentence punctuation, quotes, brackets, the hyphen
+# and the dashes. A symbol that stands for a word, such as ``&``, ``%`` or a digit, is not
+# one: it has a pronunciation the lexicon would have to supply.
+SILENT_MARKS = ".,;:!?\u00bf\u00a1'\"()[]{}-\u2013\u2014\u2026\u201c\u201d\u2018\u2019\u00ab\u00bb"
+_JOINS = re.compile("[-\u2013\u2014]+")
+
+
 def _lexicon_key(word: str) -> str:
     """The spelling a word is filed under and looked up by.
 
     Composed here as well as in ``read_rows``: a key is read from a lexicon file as
-    written, and a caller's own file may hold it decomposed.
+    written, and a caller's own file may hold it decomposed. The lexicons write the
+    apostrophe as ``'``, so the typographic one (U+2019) is read as it.
     """
-    return unicodedata.normalize("NFC", word.lower())
+    return unicodedata.normalize("NFC", word.lower()).replace("\u2019", "'")
 
 
 class PhonemeTokenizer:
@@ -138,38 +147,88 @@ class PhonemeTokenizer:
 
         return vocab
 
+    def _spoken_as(self, word: str, lexicon: str) -> list[list[list[str]]] | None:
+        """The lexicon entries a written word is spoken as, in order, each a list of
+        pronunciations. ``None`` if the word cannot be spoken.
+
+        The lexicon decides which marks belong to a word. Of the spellings left by taking
+        :data:`SILENT_MARKS` off the word's two ends, the longest one the lexicon holds
+        is the word: ``goin',`` is ``goin'``, ``mr.`` is ``mr.`` and ``(read)`` is
+        ``read``. A mark inside a word is never taken out, so ``don't`` and ``o'clock``
+        are looked up whole.
+
+        A word of marks alone is spoken as nothing, an empty list. A word the lexicon
+        does not hold whole is spoken as its parts when hyphens or dashes join it, one
+        entry a part: ``well-known`` is ``well`` then ``known``.
+        """
+        key = _lexicon_key(word)
+        whole = self.pronunciation_dict.get(key)
+        if whole is not None and lexicon in whole:
+            return [whole[lexicon]]
+        core = key.strip(SILENT_MARKS)
+        if not core:
+            return []
+        n_lead = len(key) - len(key.lstrip(SILENT_MARKS))
+        lead, trail = key[:n_lead], key[n_lead + len(core) :]
+        for kept in range(len(lead) + len(trail), -1, -1):
+            for t in range(min(kept, len(trail)), max(kept - len(lead), 0) - 1, -1):
+                spelling = lead[len(lead) - (kept - t) :] + core + trail[:t]
+                entry = self.pronunciation_dict.get(spelling, {})
+                if lexicon in entry:
+                    return [entry[lexicon]]
+        parts = _JOINS.split(core)
+        if len(parts) == 1:
+            return None
+        spoken: list[list[list[str]]] = []
+        for part in parts:
+            entries = self._spoken_as(part, lexicon)
+            if entries is None:
+                return None
+            spoken.extend(entries)
+        return spoken
+
     def _get_phrase_phonemes(
         self, phrase: str, word_langs: tuple[str, ...], numbers: tuple[int, ...]
     ) -> list | None:
         """The phonemes of a row, each word looked up in its own language's lexicon.
 
-        Words are joined by ``[SPC]``, and word ``i`` contributes pronunciation
-        ``numbers[i]`` of those its lexicon lists, counted from 1. A word whose language
-        differs from the previous word's has that language's token before its first
-        phoneme, so after the ``[SPC]``. ``None`` if a word is missing
-        from its language's lexicon, whichever other lexicons hold it: a word tagged with
-        one language is never pronounced in another. An unspecified language reads the
-        English lexicon.
+        Spoken words are joined by ``[SPC]``, and word ``i`` contributes pronunciation
+        ``numbers[i]`` of those its lexicon lists, counted from 1. :meth:`_spoken_as`
+        says what a written word is spoken as, so a word of punctuation alone adds
+        nothing, not even a ``[SPC]``. A spoken word whose language differs from the one
+        before it has that language's token before its first phoneme, so after the
+        ``[SPC]``. ``None`` if a word is missing from its language's lexicon, whichever
+        other lexicons hold it: a word tagged with one language is never pronounced in
+        another. An unspecified language reads the English lexicon.
 
-        Raises ``ValueError`` for a number past the pronunciations a word has.
+        Raises ``ValueError`` for a number past the pronunciations a word has, and for a
+        number past 1 on a word that is not spoken as one lexicon entry.
         """
         result: list = []
+        language = word_langs[0]
         for i, word in enumerate(split_words(phrase)):
             lexicon = "en" if word_langs[i] == UNSPECIFIED else word_langs[i].lower()
-            entry = self.pronunciation_dict.get(_lexicon_key(word.group()), {})
-            if lexicon not in entry:
+            entries = self._spoken_as(word.group(), lexicon)
+            if entries is None:
                 logger.debug(f"No {lexicon} pronunciation for '{word.group()}'")
                 return None
-            if numbers[i] > len(entry[lexicon]):
+            listed = len(entries[0]) if len(entries) == 1 else 1
+            if numbers[i] > listed:
                 raise ValueError(
                     f"Pronunciation {numbers[i]} of {word.group()!r} in {word_langs[i]} was "
-                    f"asked for, and the lexicon lists {len(entry[lexicon])}"
+                    f"asked for, and the lexicon lists {listed}"
+                    if len(entries) == 1
+                    else f"Pronunciation {numbers[i]} of {word.group()!r} in {word_langs[i]} "
+                    f"was asked for, and a number picks among the pronunciations of one "
+                    f"lexicon entry: this word is spoken as {len(entries)}"
                 )
-            if i:
-                result.append("[SPC]")
-                if word_langs[i] != word_langs[i - 1]:
-                    result.append(f"[{word_langs[i]}]")
-            result.extend(entry[lexicon][numbers[i] - 1])
+            for entry in entries:
+                if result:
+                    result.append("[SPC]")
+                if word_langs[i] != language:
+                    language = word_langs[i]
+                    result.append(f"[{language}]")
+                result.extend(entry[numbers[i] - 1])
         return result
 
     def encode_input(self, texts: list[str], languages: Languages = None) -> Tokens | None:

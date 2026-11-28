@@ -316,6 +316,28 @@ tok.decode_with_languages(present.orth.ids.tolist())
 
 Nothing chooses the number for you. Which pronunciation a word has in its sentence is yours to supply, and the first one listed is only the first, not the commonest. 9242 of the 123472 English spellings list more than one pronunciation, and no Spanish spelling does. See [decision 0021](docs/decisions/0021-a-language-code-may-carry-a-pronunciation-number.md).
 
+### Punctuation
+
+Orthography keeps every character. Phonology speaks the words and not the punctuation,
+so a punctuated row has a pronunciation.
+
+```python
+from bridge import BridgeTokenizer
+
+tok = BridgeTokenizer()
+
+row = tok.encode_input(['"good morning," said mr. brown-bear!'], ["EN"])
+" ".join(tok.phoneme_tokenizer.decode(row.phon.ids.tolist())[0])
+# 'G UH1 D [SPC] M AO1 R N IH0 NG [SPC] S EH1 D [SPC] M IH1 S T ER0 [SPC] B R AW1 N [SPC] B EH1 R'
+tok.decode(ortho_indices=row.orth.ids.tolist())["orthographic"]
+# ['"good morning," said mr. brown-bear!']
+```
+
+The lexicon decides which marks belong to a word. `mr.`, `goin'` and `don't` are lexicon
+entries and are read whole. Marks left over at a word's ends are dropped. A hyphenated
+word the lexicon lacks is read as its parts. A numeral or a symbol such as `&` is not
+expanded, so a row holding one has no pronunciation.
+
 ### Characters
 
 The orthographic vocabulary holds 125 entries. Each keeps its id for good, because an id is a row of every checkpoint's orthographic embedding. New characters are added at the end.

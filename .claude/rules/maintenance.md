@@ -155,6 +155,10 @@ general instruction to keep things updated.
 - an issue in Known defects is closed, or a defect of comparable severity is found
 - a decision record is added, since the index lives here
 
+- which marks phonology leaves unspoken changes (`SILENT_MARKS`), or how a written word
+  is matched to a lexicon entry; the README's "Punctuation" section says the same thing
+  and moves with it
+
 ## Update `BRIDGE-Models.drawio` when
 
 - a module is added to or removed from any pathway's data path; the test catches a block drawn
