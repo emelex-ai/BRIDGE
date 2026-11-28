@@ -109,14 +109,20 @@ def test_a_cuda_model_needs_no_explicit_to_from_the_caller():
     tokenizer = BridgeTokenizer()
     inputs = tokenizer.encode_input(["cat", "dog"])
     assert inputs.phon is not None
-    start = tokenizer.orth_start([None, None])
+    orth_start = tokenizer.orth_start([None, None])
+    phon_start = tokenizer.phon_start([None, None])
     model = build_from(tokenizer)
 
     assert placement(model) == [str(device_manager.device)]
 
     for pathway in ("o2p", "op2op", "p2o", "p2p", "o2o"):
         output = model.generate(
-            inputs, pathway, max_new_tokens=4, orth_start=start, deterministic=True
+            inputs,
+            pathway,
+            max_new_tokens=4,
+            orth_start=orth_start,
+            phon_start=phon_start,
+            deterministic=True,
         )
         assert output.global_encoding.device.type == "cuda"
 

@@ -7,9 +7,10 @@ that ``PATHWAY_IO`` says is read, which means a new pathway is covered the momen
 added to the table, and a check that stops applying to one modality fails here rather
 than silently narrowing.
 
-A pathway that writes orthography also takes ``orth_start``, the ``[LANG, BOS]`` rows the
-caller names the output language with. It is the caller's tensor, so it is checked like
-the encoder inputs, and its sweep runs over every pathway that writes orthography.
+A pathway also takes a start for each modality it writes, ``orth_start`` or ``phon_start``:
+the ``[LANG, BOS]`` rows the caller names the output language with. Each is the caller's
+tensor, so it is checked like the encoder inputs, and one sweep runs over every pathway
+and every modality it writes.
 
 Every pathway takes ``max_new_tokens``, the cap on what it writes. It is a positive int
 and is checked on every pathway. The length of what a pathway reads is not checked: any
@@ -43,25 +44,28 @@ def mask(rows=2, cols=4, dtype=torch.bool):
 
 
 def start(rows=2, cols=2, dtype=torch.long):
-    """A well-formed orthographic start: zeros index the vocabulary like any other id."""
+    """A well-formed start for either modality: zero indexes both id spaces."""
     return torch.zeros((rows, cols), dtype=dtype)
 
 
 def well_formed(pathway):
-    """The keyword arguments ``pathway`` accepts: real tensors for what it reads and, if
-    it writes orthography, a start. None else."""
+    """The keyword arguments ``pathway`` accepts: real tensors for what it reads and a
+    start for each modality it writes. None else."""
     reads, writes = PATHWAY_IO[pathway]
     return {
         "o": ids() if "orth" in reads else None,
         "om": mask() if "orth" in reads else None,
         "p": ids() if "phon" in reads else None,
         "pm": mask() if "phon" in reads else None,
-        "s": start() if "orth" in writes else None,
+        "orth_start": start() if "orth" in writes else None,
+        "phon_start": start() if "phon" in writes else None,
     }
 
 
-def validate(model, pathway, o=None, om=None, p=None, pm=None, s=None, cap=5):
-    model._validate_generate_input(pathway, o, om, p, pm, s, cap)
+def validate(
+    model, pathway, o=None, om=None, p=None, pm=None, orth_start=None, phon_start=None, cap=5
+):
+    model._validate_generate_input(pathway, o, om, p, pm, orth_start, phon_start, cap)
 
 
 # The id-space bound differs per modality; nothing else does.
@@ -165,52 +169,84 @@ def test_a_modality_a_pathway_reads_must_be_present(model, pathway, missing):
             validate(model, pathway, **kwargs)
 
 
-WRITES_ORTH = [pathway for pathway in PATHWAYS if "orth" in PATHWAY_IO[pathway][1]]
+# Which pathways write each modality, written out by hand, and so which need its start.
+WRITES = {"orth": ["p2o", "op2op", "o2o"], "phon": ["o2p", "op2op", "p2p"]}
+# The modality as a message about its start spells it.
+WRITTEN = {"orth": "orthography", "phon": "phonology"}
 
-# (case id, the start to pass, expected message fragment).
+# (case id, the start to pass for a modality, expected message fragment). `{name}` is the
+# argument, `orth_start` or `phon_start`.
 MALFORMED_START = [
-    ("missing", None, "writes orthography, so it needs orth_start"),
-    ("not_tensor", [[7, 0], [7, 0]], "orth_start must be a torch.Tensor"),
-    ("float", start(dtype=torch.float), "orth_start must have dtype torch.long or torch.int"),
-    ("one_row_for_two", start(rows=1), "orth_start must be (2, 2)"),
-    ("a_row_too_many", start(rows=3), "orth_start must be (2, 2)"),
-    ("lone_bos", start(cols=1), "orth_start must be (2, 2)"),
-    ("three_wide", start(cols=3), "orth_start must be (2, 2)"),
-    ("one_dimensional", torch.zeros(2, dtype=torch.long), "orth_start must be (2, 2)"),
-    ("on_another_device", start().to("meta"), "orth_start must be on device"),
+    ("missing", lambda m: None, "writes {written}, so it needs {name}"),
+    ("not_tensor", lambda m: [[7, 0], [7, 0]], "{name} must be a torch.Tensor"),
+    (
+        "float",
+        lambda m: start(dtype=torch.float),
+        "{name} must have dtype torch.long or torch.int",
+    ),
+    ("one_row_for_two", lambda m: start(rows=1), "{name} must be (2, 2)"),
+    ("a_row_too_many", lambda m: start(rows=3), "{name} must be (2, 2)"),
+    ("lone_bos", lambda m: start(cols=1), "{name} must be (2, 2)"),
+    ("three_wide", lambda m: start(cols=3), "{name} must be (2, 2)"),
+    ("one_dimensional", lambda m: torch.zeros(2, dtype=torch.long), "{name} must be (2, 2)"),
+    ("on_another_device", lambda m: start().to("meta"), "{name} must be on device"),
     (
         "id_out_of_range",
-        torch.full((2, 2), VOCAB.orth_vocab_size),
-        f"orth_start ids must lie in [0, {VOCAB.orth_vocab_size})",
+        lambda m: torch.full((2, 2), ID_SPACE[m]),
+        "{name} ids must lie in [0, {space})",
     ),
-    ("negative_id", torch.full((2, 2), -1), "orth_start ids must lie in [0, "),
+    ("negative_id", lambda m: torch.full((2, 2), -1), "{name} ids must lie in [0, {space})"),
+]
+
+START_SWEEP = [
+    pytest.param(pathway, modality, make, message, id=f"{pathway}_{modality}_start_{case}")
+    for modality in MODALITIES
+    for pathway in WRITES[modality]
+    for case, make, message in MALFORMED_START
 ]
 
 
-@pytest.mark.parametrize("pathway", WRITES_ORTH)
-@pytest.mark.parametrize(
-    ("bad_start", "message"), [pytest.param(s, m, id=i) for i, s, m in MALFORMED_START]
-)
-def test_every_pathway_that_writes_orthography_checks_its_start(model, pathway, bad_start, message):
-    """Oracle: the rule that the start is ``[LANG, BOS]`` for each row of the batch.
+def test_the_hand_written_table_of_writers_agrees_with_pathway_io():
+    """``WRITES`` decides which pathways the start sweeps run on, so a pathway that began
+    to write a modality and was not added here would go unchecked in silence."""
+    assert WRITES == {
+        modality: [pathway for pathway in PATHWAYS if modality in PATHWAY_IO[pathway][1]]
+        for modality in MODALITIES
+    }
 
-    Everything else about the call is well formed, so the rejection is the start's. A
-    missing start names the pathway, since which pathways need one is the thing a caller
-    has to learn from the message.
+
+@pytest.mark.parametrize(("pathway", "modality", "make", "message"), START_SWEEP)
+def test_every_pathway_checks_the_start_of_each_modality_it_writes(
+    model, pathway, modality, make, message
+):
+    """Oracle: the rule that a start is ``[LANG, BOS]`` for each row of the batch, in
+    either modality.
+
+    Everything else about the call is well formed, the other modality's start included
+    on ``op2op``, so the rejection is this start's and names it. A missing start names the
+    pathway, since which pathways need one is the thing a caller has to learn from the
+    message. The id bound is the modality's own: the orthographic vocabulary, or the rows
+    of the phoneme table.
     """
-    assert WRITES_ORTH == ["p2o", "op2op", "o2o"]
-    kwargs = {**well_formed(pathway), "s": bad_start}
+    name = f"{modality}_start"
+    bad_start = make(modality)
+    expected = message.format(name=name, written=WRITTEN[modality], space=ID_SPACE[modality])
+
     with pytest.raises(ValueError) as excinfo:
-        validate(model, pathway, **kwargs)
-    assert message in str(excinfo.value)
+        validate(model, pathway, **{**well_formed(pathway), name: bad_start})
+    assert expected in str(excinfo.value)
     if bad_start is None:
         assert f"pathway {pathway!r}" in str(excinfo.value)
+        assert f"BridgeTokenizer.{name}" in str(excinfo.value)
 
 
-@pytest.mark.parametrize("pathway", [p for p in PATHWAYS if p not in WRITES_ORTH])
-def test_a_pathway_that_writes_no_orthography_needs_no_start(model, pathway):
-    """The control for the sweep above: the start is asked for by what a pathway writes."""
-    assert well_formed(pathway)["s"] is None
+@pytest.mark.parametrize(
+    ("pathway", "modality"),
+    [(p, m) for m in MODALITIES for p in PATHWAYS if p not in WRITES[m]],
+)
+def test_a_pathway_needs_no_start_for_a_modality_it_does_not_write(model, pathway, modality):
+    """The control for the sweep above: a start is asked for by what a pathway writes."""
+    assert well_formed(pathway)[f"{modality}_start"] is None
     validate(model, pathway, **well_formed(pathway))
 
 
@@ -252,12 +288,13 @@ def test_every_positive_int_is_a_cap(model, pathway, cap):
     validate(model, pathway, **well_formed(pathway), cap=cap)
 
 
-@pytest.mark.parametrize("pathway", WRITES_ORTH)
-def test_a_missing_start_is_reported_before_a_bad_cap(model, pathway):
+@pytest.mark.parametrize(("pathway", "modality"), [(p, m) for m in MODALITIES for p in WRITES[m]])
+def test_a_missing_start_is_reported_before_a_bad_cap(model, pathway, modality):
     """A call wrong in two ways reports the start. Which check fires is part of the
     contract, and the start is the one a caller cannot guess a value for."""
-    with pytest.raises(ValueError, match="needs orth_start"):
-        validate(model, pathway, **{**well_formed(pathway), "s": None}, cap=0)
+    name = f"{modality}_start"
+    with pytest.raises(ValueError, match=f"needs {name}"):
+        validate(model, pathway, **{**well_formed(pathway), name: None}, cap=0)
 
 
 @pytest.mark.parametrize("pathway", PATHWAYS)

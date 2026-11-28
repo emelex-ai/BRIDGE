@@ -102,7 +102,7 @@ target.orth.labels   [BOS] c a t [EOS]
 ```
 
 So `[BOS]` predicts the first character, and the last character predicts `[EOS]`.
-Phonology has the same layout without the language token. The tokenizer builds the labels
+Phonology has the same layout, phonemes in place of characters. The tokenizer builds the labels
 beside the ids, and the loss and the metrics read them as they are, with no shift of their
 own. See `docs/decisions/0004` and `docs/decisions/0016`.
 
@@ -135,6 +135,7 @@ modalities, so `encode_target` returns `None` when a word has no pronunciation.
 | `encode_input(texts, languages)` | a `BridgeInput` |
 | `encode_target(texts, languages)` | a `BridgeTarget`, or `None` |
 | `orth_start(languages)` | the `(batch, 2)` `[LANG, BOS]` rows that start orthographic generation |
+| `phon_start(languages)` | the same for phonological generation, in phoneme row ids |
 
 `texts` is a list of strings, one per row, and a bare string raises `TypeError`.
 
@@ -152,29 +153,36 @@ otherwise the code count must equal the word count. An unsupported code, a wrong
 `--` beside a real code raises `ValueError`. An unsupported code gives the same message
 from every entry point, and so does a wrong count.
 
-The two modalities use the language differently.
-
-- **Phonology** looks each word up in its own language's lexicon, by its position in the
-  row. A word missing from that lexicon has no pronunciation, whichever other lexicon
-  holds it. `--` reads the English lexicon. Phonology carries no language token.
-- **Orthography** opens with the first word's language token and writes a language token
-  again only where the language changes, directly before that word's first character.
+Both modalities lay a row out the same way. It opens with the first word's language
+token, and a language token appears again only where the language changes, directly
+before that word's first character or phoneme.
 
 ```
 the word is gato        EN EN EN ES
 [EN] [BOS] t h e _ w o r d _ i s _ [ES] g a t o [EOS]
+[EN] [BOS] DH AH0 [SPC] W ER1 D [SPC] IH1 Z [SPC] [ES] G AA0 T AO0 [EOS]
 ```
 
-The language tokens are ordinary entries in the orthographic vocabulary. A mid-row switch
-sits in a target's ids and in its labels, so it is a label the decoder is trained to emit,
-and the model needs nothing new to carry it. `decode_with_languages` reads a row back as
-its text and each word's language.
+Phonology also looks each word up in its own language's lexicon, by its position in the
+row. A word missing from that lexicon has no pronunciation, whichever other lexicon holds
+it. `--` reads the English lexicon.
+
+The language tokens are ordinary entries in the orthographic vocabulary, and rows of the
+phoneme table: `[--]`, `[EN]` and `[ES]`. A mid-row switch sits in a target's ids and in
+its labels, so it is a label the decoder is trained to emit. `decode_with_languages` reads
+an orthographic row back as its text and each word's language.
+
+The token matters when the input does not settle the output's language. A spelling read
+aloud in its own language needs nothing more: the input already opens with that
+language. Read as English and said in Spanish, it does, and the start of the output is
+what names Spanish. See `docs/decisions/0020`.
 
 Orthographic accuracy is reported as two pairs. `letter_wise_accuracy` and
 `word_wise_accuracy` count every scored token, switches included, which are the positions
 the loss trains. The `_without_switches` pair leaves out the positions whose label is a
 language token, so it measures spelling alone. `VocabSpec.orth_language_ids` names the
-language tokens and is required, so both pairs are always reported. See
+language tokens and is required, so both pairs are always reported. Phonology reports the
+same two pairs, and reads its language tokens from the phoneme table. See
 `docs/decisions/0015`.
 
 ## The orthographic vocabulary
@@ -272,11 +280,11 @@ names a position in `dataset.examples`. They differ after a shuffle, and after a
 Both are `torch.long`. Only naming separates them, and confusing them yields silently wrong
 output rather than an error.
 
-- **Row space**, 0 to 97, indexes rows of the phoneme table: *which phoneme*. Every
+- **Row space**, 0 to 100, indexes rows of the phoneme table: *which phoneme*. Every
   phonological id outside the table is one: the `ids` and `labels` of `BridgeInput.phon`
   and `BridgeTarget.phon`, `GenerationOutput.phon_tokens`, the three `VocabSpec.phon_*_row`
   ids, and what `Model.embed_phon_tokens` and `PhonemeTokenizer.decode` take.
-- **Feature space**, 0 to 35, indexes phonetic feature columns: *which feature*. It is the
+- **Feature space**, 0 to 38, indexes phonetic feature columns: *which feature*. It is the
   columns of the table and the rows of the model's `phonology_embedding`, and nothing a
   caller is handed.
 
@@ -286,22 +294,25 @@ a phoneme's row.
 ## The phoneme table
 
 `bridge/core/phonreps.py` owns the feature scheme and is the single source of truth. It builds
-a `PhonemeTable` from `bridge/core/phonreps.csv`: a `(98, 36)` multi-hot matrix of 98 phonemes
+a `PhonemeTable` from `bridge/core/phonreps.csv`: a `(101, 39)` multi-hot matrix of 101 rows
 by 31 phonetic features plus 5 special-token columns (`[BOS]`, `[EOS]`, `[UNK]`, `[SPC]`,
-`[PAD]`). Loading is cached per device for the process lifetime.
+`[PAD]`) and 3 language-token columns (`[--]`, `[EN]`, `[ES]`). Loading is cached per
+device for the process lifetime.
 
-Of the 98 rows, 93 are phonemes read from the csv and 5 are the special tokens. No two
-rows share a feature vector.
+Of the 101 rows, 93 are phonemes read from the csv, 5 are the special tokens and 3 are the
+language tokens. No two rows share a feature vector.
 
 | rows | hold |
 |---|---|
 | 0 to 85 | the first 86 rows of the csv: the ARPAbet phonemes, and `_`, which has no feature |
 | 86 to 90 | `[BOS]`, `[EOS]`, `[UNK]`, `[SPC]`, `[PAD]` |
-| 91 to 97 | the rest of the csv: seven phonemes of Spanish |
+| 91 to 97 | the next seven rows of the csv: seven phonemes of Spanish |
+| 98 to 100 | `[--]`, `[EN]`, `[ES]` |
 
-The special tokens sit inside the table so that no row id ever moves. A phoneme appended
-to the csv takes the next id after the last. `PhonemeTable.phonetic_features` is the 93
-phonemes without the special tokens, in csv order, so its row 86 is table row 91.
+The special tokens and the language tokens sit inside the table, each block at the row
+that was next when it was added, so that no row id ever moves. A phoneme appended to the
+csv takes the next id after the last. `PhonemeTable.phonetic_features` is the 93 phonemes
+without the special and language tokens, in csv order, so its row 86 is table row 91.
 
 **Seven rows are Spanish.** The Spanish lexicon writes each with a symbol ARPAbet lacks.
 Each row is built from an existing row and uses only the 31 features.
@@ -388,10 +399,10 @@ embeddings.
 
 | point | rule |
 |---|---|
-| The kinds | "A phoneme", and each special token a label can hold: `[EOS]`, `[UNK]` and `[SPC]`, which are `PREDICTED_SPECIAL_TOKENS` |
-| What the model returns | The log-probability of every row of the table, `(batch, 98, seq)`. `[BOS]` and `[PAD]` are never labels, so their probability is zero |
+| The kinds | "A phoneme", and each other token a label can hold: `[EOS]`, `[UNK]`, `[SPC]`, `[BOS]`, `[EN]` and `[ES]`, which are `PREDICTED_SPECIAL_TOKENS` |
+| What the model returns | The log-probability of every row of the table, `(batch, 101, seq)`. `[--]` and `[PAD]` are never labels, so their probability is zero |
 | The loss | The negative log-probability of the label's row, averaged over the scored positions. A position labelled `[PAD]` is not scored |
-| A special token's position | It trains the kind reader alone. The feature scores get exactly zero gradient from it |
+| A special or language token's position | It trains the kind reader alone. The feature scores get exactly zero gradient from it |
 | The choice | The most probable kind, and if that is a phoneme, the most probable phoneme. `Model.choose_phon_rows` makes it, for the metrics and for generation |
 
 Both readers run at every position. A form has two boxes, "what kind?" and "which sound?",
@@ -402,13 +413,14 @@ condition that the answer is a real phoneme. It can write no vector that is not 
 What it cannot do is hold "K or S" without giving some probability to `T` and `X`, which
 are the place of one with the manner of the other. See `docs/decisions/0019`.
 
-Four metrics score the chosen rows against the labels.
+Six metrics score the chosen rows against the labels.
 
 | metric | meaning |
 |---|---|
 | `phon_kind_accuracy` | the share of scored positions whose kind is right |
 | `phon_phoneme_wise_accuracy` | the share of scored positions whose row is right |
 | `phon_word_accuracy` | the share of batch rows with every scored position right |
+| `phon_phoneme_wise_accuracy_without_switches`, `phon_word_accuracy_without_switches` | the two above, leaving out the positions whose label is a language token |
 | `phon_feature_accuracy` | over positions whose label is a phoneme, the share of the 31 features the chosen row has right. Beside the row above, it says whether errors land near or far |
 
 ## Position and length
@@ -525,7 +537,7 @@ a file row: input string, target string, one language code per word of each
   -> Model.embed_o                    -> global memory (batch, d_embedding, d_model)
        orthography_encoder              token embeddings in; self-attention rotated by position
        transformer_mixer                the global rows and the encoding in; no position
-  -> Model._decode_phon               -> logits["phon"] (batch, 98, seq), the log-probability
+  -> Model._decode_phon               -> logits["phon"] (batch, 101, seq), the log-probability
                                          of every table row
        phonology_decoder                causal self-attention rotated by position;
                                         cross-attention to the global memory, no position
@@ -551,7 +563,7 @@ phonology_embedding.weight` gives every phoneme's embedding in one small matmul,
 `state_dict`.
 
 Generation is
-`Model.generate(inputs, pathway, *, max_new_tokens, orth_start=None, deterministic=False)`.
+`Model.generate(inputs, pathway, *, max_new_tokens, orth_start=None, phon_start=None, deterministic=False)`.
 It reads a `BridgeInput` and nothing else: there is no target, and nothing about the
 output is taken from the input in silence. It replaces the decoder call with one loop,
 which both modalities run. The loop writes one token per step and decodes the whole
@@ -566,8 +578,7 @@ the start.
 
 `max_new_tokens` is the most tokens to write after the start of each sequence. It is
 keyword-only and required, with no default: the model holds no length to fall back on.
-The start is `[LANG, BOS]` for orthography and `[BOS]` for phonology, and it is not
-counted.
+The start is `[LANG, BOS]` in both modalities, and it is not counted.
 
 | point | rule |
 |---|---|
@@ -577,7 +588,7 @@ counted.
 | A cut row | It reached the cap and holds no `[EOS]`. That is how a caller sees it was cut |
 | `op2op` | The one cap applies to each modality written |
 | Sizing, orthography | `n` characters, spaces included, take `n + 1` tokens, and one more for each change of language |
-| Sizing, phonology | One token for each phoneme, one for each gap between words, and one for `[EOS]` |
+| Sizing, phonology | One token for each phoneme, one for each gap between words, one for `[EOS]`, and one more for each change of language |
 | Cost | The batch is dense, so one row that never ends runs every row to the cap |
 
 A row is finished when it holds its modality's `[EOS]` id, in either modality. A cut row
@@ -591,6 +602,9 @@ change of language is the decoder's to emit. These are the two positions trainin
 the orthographic decoder first. `generate` checks the shape, dtype, device and id range of
 `orth_start`, not which ids it holds. A pathway that writes no orthography does not read
 it. See `docs/decisions/0008` and `docs/decisions/0016`.
+
+A pathway that writes phonology requires `phon_start` in the same way, built by
+`BridgeTokenizer.phon_start(["ES", ...])`. `op2op` takes both. See `docs/decisions/0020`.
 
 ## Who drives training
 
@@ -666,3 +680,4 @@ is for is named here by its number.
 | [0017](decisions/0017-positions-are-computed-for-any-length.md) | Position is a rotation inside the self-attention of the encoders and decoders, computed for any length; generation takes a required `max_new_tokens`; `d_embedding` defaults to 2; checkpoints from a model with position tables are refused |
 | [0018](decisions/0018-spanish-has-its-letters-and-phonemes-and-rows-stay-apart.md) | Sixteen Spanish characters and seven Spanish phonemes take ids after every existing one; where a phoneme's coding is debated the table takes the one that leaves rows farther apart; checkpoints saved before this are refused |
 | [0019](decisions/0019-the-phonological-decoder-chooses-a-kind-then-a-phoneme.md) | The phonological decoder chooses a kind of token, then a phoneme through the 31 phonetic features; labels and generated tokens are phoneme row ids; one generation loop serves both modalities; checkpoints saved before this are refused |
+| [0020](decisions/0020-phonology-carries-a-language-token.md) | A phonological row opens with the language token of its first word and holds one again where the language changes, as an orthographic row does; `phon_start` names the language phonological generation starts in |

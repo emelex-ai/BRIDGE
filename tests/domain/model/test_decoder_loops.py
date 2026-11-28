@@ -10,6 +10,10 @@ because all the lengths coincide.
 Each test runs on both modalities. The loop takes ``max_new_tokens``, the most steps it
 may take after the start. The tests here pass ``CAP`` and a row that never finishes runs
 for exactly that many steps.
+
+The two modalities are started at different widths, so nothing here can pass by counting
+a start as one token: phonology from ``[LANG, BOS]``, as ``generate`` starts it, and
+orthography from a lone ``[BOS]``, since ``TEST_VOCAB`` has no language token.
 """
 
 import pytest
@@ -24,7 +28,10 @@ BATCH = 4
 CAP = 29  # the most steps a loop may take after its start
 MODALITIES = ["orth", "phon"]
 # What each modality starts from, writes when it is not finishing, and finishes with.
-START = {"orth": TEST_VOCAB.orth_bos_id, "phon": TEST_VOCAB.phon_bos_row}
+START = {
+    "orth": [TEST_VOCAB.orth_bos_id],
+    "phon": [PHONEME_TABLE.row_index["[EN]"], TEST_VOCAB.phon_bos_row],
+}
 NOT_EOS = {"orth": 7, "phon": PHONEME_TABLE.row_index["K"]}
 EOS = {"orth": TEST_VOCAB.orth_eos_id, "phon": TEST_VOCAB.phon_eos_row}
 
@@ -63,7 +70,7 @@ def run_loop(model, prompt, finish_at, modality):
                 tokens[b] = EOS[modality]
         return tokens
 
-    start = torch.full((BATCH, 1), START[modality], dtype=torch.long)
+    start = torch.tensor([START[modality]] * BATCH)
     if modality == "orth":
         model.ortho_sample = lambda probs, deterministic: forced().unsqueeze(-1)
         probs, tokens = model.orthography_decoder_loop(start, prompt, CAP, deterministic=True)
@@ -75,22 +82,22 @@ def run_loop(model, prompt, finish_at, modality):
 
 @pytest.mark.parametrize("modality", MODALITIES)
 @pytest.mark.parametrize(
-    ("finish_at", "expected_lengths"),
+    ("finish_at", "expected_steps"),
     [
-        ({0: 0, 1: 2, 2: 5}, [2, 4, 7, 1 + CAP]),  # mixed, one item never finishing
-        ({}, [1 + CAP] * 4),  # nobody finishes: one row per step, plus the start
-        ({0: 0, 1: 0, 2: 0, 3: 0}, [2, 2, 2, 2]),  # all finish at once, loop breaks early
+        ({0: 0, 1: 2, 2: 5}, [1, 3, 6, CAP]),  # mixed, one item never finishing
+        ({}, [CAP] * 4),  # nobody finishes: one row per step
+        ({0: 0, 1: 0, 2: 0, 3: 0}, [1, 1, 1, 1]),  # all finish at once, loop breaks early
         # Three wait on a straggler, which finishes on the last step the cap allows.
-        ({0: 3, 1: 3, 2: 3, 3: CAP - 1}, [5, 5, 5, 1 + CAP]),
+        ({0: 3, 1: 3, 2: 3, 3: CAP - 1}, [4, 4, 4, CAP]),
     ],
 )
-def test_probs_stop_at_each_sequences_own_eos(model, prompt, modality, finish_at, expected_lengths):
-    """An item finishing first at step ``k`` keeps ``k + 2`` rows: the start, then steps
-    0..k. One that never finishes keeps ``1 + CAP``: the start, then every step the cap
-    allows."""
+def test_probs_stop_at_each_sequences_own_eos(model, prompt, modality, finish_at, expected_steps):
+    """An item finishing first at step ``k`` keeps one row for each token of its start, then
+    ``k + 1`` rows for steps 0..k. One that never finishes keeps ``CAP`` rows after its
+    start: every step the cap allows."""
     probs, _, steps = run_loop(model, prompt, finish_at, modality)
-    assert [len(p) for p in probs] == expected_lengths
-    assert steps == max(expected_lengths) - 1, "the loop ran a step past the last row's end"
+    assert [len(p) for p in probs] == [len(START[modality]) + kept for kept in expected_steps]
+    assert steps == max(expected_steps), "the loop ran a step past the last row's end"
 
 
 @pytest.mark.parametrize("modality", MODALITIES)
@@ -98,16 +105,20 @@ def test_probs_rows_stay_aligned_to_their_step(model, prompt, modality):
     """The ragged cut must be a prefix per item, not a shifted or gathered slice.
 
     Every batch item shares a prompt, so at any given step they all see the same
-    distribution. Item 0 keeps only its first row, item 3 keeps all of them, so if the
-    split were misaligned, the rows they share would disagree.
+    distribution. Item 0 keeps only its first step, item 3 keeps all of them, so if the
+    split were misaligned, the rows they share would disagree. Before the steps comes one
+    placeholder for each token of the start, certain of that token.
     """
     probs, _, _ = run_loop(model, prompt, {0: 0, 1: 2, 2: 5}, modality)
+    width = len(START[modality])
 
     for b, row in enumerate(probs):
-        assert torch.equal(row[0], probs[0][0]), f"item {b} has a different placeholder"
-        assert row[0][START[modality]] == 1
-        for step, kept in enumerate(row[1:]):
-            assert torch.equal(kept, probs[3][1 + step]), f"item {b} step {step} misaligned"
+        for position, token in enumerate(START[modality]):
+            assert row[position][token] == 1 and row[position].sum() == 1, (
+                f"item {b} is not certain of the token its start holds at {position}"
+            )
+        for step, kept in enumerate(row[width:]):
+            assert torch.equal(kept, probs[3][width + step]), f"item {b} step {step} misaligned"
             assert kept.sum().item() == pytest.approx(1.0, abs=1e-5)
 
 
@@ -119,7 +130,7 @@ def test_a_finished_row_holds_its_eos_and_then_padding(model, prompt, modality):
     _, tokens, _ = run_loop(model, prompt, {0: 0, 1: 2}, modality)
     start, other, eos = START[modality], NOT_EOS[modality], EOS[modality]
 
-    assert tokens.shape == (BATCH, 1 + CAP)
-    assert tokens[0].tolist() == [start, eos] + [pad] * (CAP - 1)
-    assert tokens[1].tolist() == [start, other, other, eos] + [pad] * (CAP - 3)
-    assert tokens[3].tolist() == [start] + [other] * CAP
+    assert tokens.shape == (BATCH, len(start) + CAP)
+    assert tokens[0].tolist() == [*start, eos] + [pad] * (CAP - 1)
+    assert tokens[1].tolist() == [*start, other, other, eos] + [pad] * (CAP - 3)
+    assert tokens[3].tolist() == [*start] + [other] * CAP

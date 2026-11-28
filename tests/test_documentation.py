@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from bridge.core.phonreps import SPECIAL_TOKENS, load_phoneme_table
+from bridge.core.phonreps import LANGUAGE_TOKENS, SPECIAL_TOKENS, load_phoneme_table
 from bridge.domain.model.model import PATHWAYS
 from bridge.domain.tokenizer import BridgeTokenizer
 
@@ -64,8 +64,10 @@ def test_phoneme_table_dimensions_are_documented(architecture, project_rules):
     rows, cols = TABLE.multihot.shape
     base = TABLE.base_dim
     assert f"`({rows}, {cols})`" in architecture, f"table is ({rows}, {cols})"
-    assert f"{rows} phonemes by {base} phonetic features" in flat(architecture)
+    assert f"{rows} rows by {base} phonetic features" in flat(architecture)
     assert f"{len(SPECIAL_TOKENS)} special-token columns" in flat(architecture)
+    assert f"{len(LANGUAGE_TOKENS)} language-token columns" in flat(architecture)
+    assert cols == base + len(SPECIAL_TOKENS) + len(LANGUAGE_TOKENS)
     for doc in (flat(architecture), flat(project_rules)):
         assert f"0 to {rows - 1}" in doc, f"row space upper bound is {rows - 1}"
         assert f"0 to {cols - 1}" in doc, f"feature space upper bound is {cols - 1}"
@@ -82,24 +84,34 @@ def test_recorded_fingerprint_matches_the_table(project_rules):
 
 
 def test_the_documented_row_layout_is_the_tables(architecture, readme):
-    """Which rows hold the csv's phonemes, which the special tokens, and how many of each.
+    """Which rows hold the csv's phonemes, which the special tokens and which the language
+    tokens, and how many of each.
 
-    Oracle: the live table. A phoneme appended to phonreps.csv moves the last range and
-    the phoneme count.
+    Oracle: the live table. A phoneme appended to phonreps.csv takes the row after the
+    last, so it adds a range to the map's table and moves the phoneme count.
     """
     special = sorted(TABLE.row_index[token] for token in SPECIAL_TOKENS)
+    language = sorted(TABLE.row_index[token] for token in LANGUAGE_TOKENS)
     phonemes = len(TABLE.phonemes)
-    tokens = ", ".join(f"`{token}`" for token in SPECIAL_TOKENS)
     assert (
-        f"Of the {TABLE.num_rows} rows, {phonemes} are phonemes read from the csv and "
-        f"{len(SPECIAL_TOKENS)} are the special tokens" in flat(architecture)
+        f"Of the {TABLE.num_rows} rows, {phonemes} are phonemes read from the csv, "
+        f"{len(SPECIAL_TOKENS)} are the special tokens and {len(LANGUAGE_TOKENS)} are the "
+        "language tokens" in flat(architecture)
     )
     assert f"| 0 to {special[0] - 1} |" in architecture
-    assert f"| {special[0]} to {special[-1]} | {tokens} |" in architecture
-    assert f"| {special[-1] + 1} to {TABLE.num_rows - 1} |" in architecture
-    assert f"is the {phonemes} phonemes without the special tokens" in flat(architecture)
+    for rows, tokens in ((special, SPECIAL_TOKENS), (language, LANGUAGE_TOKENS)):
+        names = ", ".join(f"`{token}`" for token in tokens)
+        assert f"| {rows[0]} to {rows[-1]} | {names} |" in architecture
+    assert f"| {special[-1] + 1} to {language[0] - 1} |" in architecture
+    assert language[-1] == TABLE.num_rows - 1, "a phoneme was appended: the map needs its range"
+    assert f"is the {phonemes} phonemes without the special and language tokens" in flat(
+        architecture
+    )
     assert f"The table holds {phonemes} phonemes" in flat(readme)
-    assert f"({phonemes} phonemes and {len(SPECIAL_TOKENS)} specials)" in PROJECT_RULES.read_text()
+    assert (
+        f"({phonemes} phonemes, {len(SPECIAL_TOKENS)} specials and {len(LANGUAGE_TOKENS)} "
+        "language tokens)" in PROJECT_RULES.read_text()
+    )
 
 
 def test_the_documented_spanish_phonemes_are_the_tables(architecture):
@@ -113,7 +125,7 @@ def test_the_documented_spanish_phonemes_are_the_tables(architecture):
     live = {
         phoneme: (row, {features[column] for column in TABLE.features_of(row).tolist()})
         for phoneme, row in TABLE.row_index.items()
-        if row > last_special
+        if row > last_special and phoneme not in LANGUAGE_TOKENS
     }
     section = architecture.split("| symbol | row | sound |")[1].split("\n\n")[0]
     listed = {

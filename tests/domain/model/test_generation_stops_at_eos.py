@@ -13,14 +13,14 @@ produces the right string as it is. ``docs/decisions/0009`` carries the measurem
 perturbs `global_encoding` by up to about 1e-06, and every token is a choice between
 probabilities, so two that sit within that of each other can change places between a solo
 and a batched run. That is unrelated to padding, and it has been observed elsewhere in the
-lexicon. It does not reach these tests: measured in this exact configuration (seed 75,
+lexicon. It does not reach these tests: measured in this exact configuration (seed 110,
 `MIXED`, a cap of 28, CPU, an orthographic vocabulary of 125, the phoneme table of
-``docs/decisions/0018`` and the two readers of ``docs/decisions/0019``), the smallest
-margin of a phonological choice on `o2p`, between two kinds or between two phonemes, is
-8.0e-04, about 950 times the perturbation, and the smallest orthographic argmax margin is
-5.0e-05, about 60 times it. The seed was chosen by that measurement, out of 200: it is one
-of seven on which `p2o` ends two rows at different steps and every test here passes, and
-of those it has the widest orthographic margin. If a future edit to the model config or
+``docs/decisions/0018``, the two readers of ``docs/decisions/0019`` and the language
+token of ``docs/decisions/0020``), the smallest gap between the two most probable choices
+at any phonological position is 8.4e-04, about 840 times the perturbation, and the
+smallest at any orthographic position is 2.6e-05, about 26 times it. The seed was chosen
+by that measurement, out of 200. Seven pass every test here, four of those end two rows
+of `p2o` at different steps, and of the four it has the widest orthographic gap. If a future edit to the model config or
 the word list makes an invariance test below fail by a single token, suspect that knife
 edge before suspecting the padding guard.
 
@@ -68,7 +68,7 @@ def vocab(tokenizer):
 
 @pytest.fixture(scope="module")
 def model(vocab):
-    built = Model(ModelConfig(vocab=vocab, d_model=32, nhead=2, seed=75))
+    built = Model(ModelConfig(vocab=vocab, d_model=32, nhead=2, seed=110))
     built.eval()
     return built
 
@@ -85,10 +85,10 @@ def phon_rows(result):
     return result.phon_tokens.tolist()
 
 
-# An untrained model terminates wherever it happens to. On this word list `p2o` ends two
-# of its five rows early and `o2o` and `op2op` end one each, so a test written against it
-# cannot choose where a row ends, and two of three pathways never end two rows at
-# different steps. Driving the sampler directly puts the termination schedule under the
+# An untrained model terminates wherever it happens to. On this word list `p2o` ends three
+# of its five rows early, `op2op` two and `o2o` none, so a test written against it
+# cannot choose where a row ends, and one of three pathways never ends a row at all.
+# Driving the sampler directly puts the termination schedule under the
 # test's control, which is the only way to cover all three shapes deliberately.
 #
 # The sampler is an input here, not an oracle. What is asserted is the loop's contract given a
@@ -111,12 +111,14 @@ class ScriptedOrthoSampler:
 
 
 def generate(model, tokenizer, words, pathway, deterministic=True):
-    """Generate from ``words``, which carry no language, starting orthography unspecified."""
+    """Generate from ``words``, which carry no language, starting each modality
+    unspecified."""
     return model.generate(
         tokenizer.encode_input(words),
         pathway,
         max_new_tokens=CAP,
         orth_start=tokenizer.orth_start([None] * len(words)),
+        phon_start=tokenizer.phon_start([None] * len(words)),
         deterministic=deterministic,
     )
 
@@ -196,7 +198,7 @@ def test_padding_starts_after_the_terminator_not_at_it(tokenizer, model, vocab):
 def test_nothing_but_padding_follows_the_orthographic_eos(tokenizer, model, vocab):
     """The same contract through the public path, on the pathway that terminates naturally.
 
-    Only `p2o` ends two rows of this word list. The scripted tests above cover the pathways
+    `p2o` ends three rows of this word list, at two different steps. The scripted tests above cover the pathways
     and shapes that an untrained model does not happen to produce.
     """
 
@@ -346,18 +348,23 @@ def test_phonological_content_does_not_depend_on_the_rest_of_the_batch(tokenizer
         )
 
 
-def test_phonological_padding_and_the_start_are_never_written_as_content(tokenizer, model, vocab):
-    """Oracle: invariant. ``[PAD]`` and ``[BOS]`` are never labels, so the decoder gives
-    them no probability. ``[BOS]`` therefore sits at position 0 and nowhere else, and
-    ``[PAD]`` only after an ``[EOS]``, where the loop puts it. In orthography ``[PAD]`` is
-    an ordinary token the model can sample mid-word; here it cannot be.
+def test_phonological_padding_and_the_unspecified_language_are_never_written_as_content(
+    tokenizer, model, vocab
+):
+    """Oracle: invariant. ``[PAD]`` and ``[--]`` are never labels, so the decoder gives
+    them no probability. ``[--]`` therefore sits at position 0, where the start put it,
+    and nowhere else, and ``[PAD]`` only after an ``[EOS]``, where the loop puts it. In
+    orthography ``[PAD]`` is an ordinary token the model can sample mid-word; here it
+    cannot be. ``[BOS]`` is a label, the one scored at position 0, so the decoder can
+    write it again.
     """
+    unspecified = tokenizer.phoneme_tokenizer.phoneme_table.row_index["[--]"]
     torch.manual_seed(3)
     rows = phon_rows(generate(model, tokenizer, MIXED * 3, "o2p", deterministic=False))
 
     padded = 0
     for row in rows:
-        assert row[0] == vocab.phon_bos_row and vocab.phon_bos_row not in row[1:]
+        assert row[:2] == [unspecified, vocab.phon_bos_row] and unspecified not in row[1:]
         eos = first_index(row, vocab.phon_eos_row)
         content = row if eos is None else row[:eos]
         assert vocab.phon_pad_row not in content

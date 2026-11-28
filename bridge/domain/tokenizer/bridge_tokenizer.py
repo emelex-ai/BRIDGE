@@ -117,6 +117,13 @@ class BridgeTokenizer:
         """
         return self.char_tokenizer.encode_target([""] * len(languages), languages).ids
 
+    def phon_start(self, languages: Sequence[str | None]) -> torch.Tensor:
+        """The ``(batch, 2)`` ``[LANG, BOS]`` rows that start phonological generation, as
+        :meth:`orth_start` gives them for orthography."""
+        start = self.phoneme_tokenizer.encode_target([""] * len(languages), languages)
+        assert start is not None  # a row with no words has no word missing from a lexicon
+        return start.ids
+
     def decode(
         self,
         ortho_indices: list[list[int]] | None = None,

@@ -1,4 +1,4 @@
-"""The orthographic decoder generates from the prefix it was trained on (issue #228).
+"""A decoder generates from the prefix it was trained on (issue #228).
 
 ``CharacterTokenizer`` lays every target out as ``[LANG, BOS, ...chars, PAD...]``, so
 during teacher forcing ``[BOS]`` sits at position 1 and the position-0 slot holds the
@@ -7,10 +7,12 @@ positions, which the caller builds with ``BridgeTokenizer.orth_start`` and passe
 ``orth_start``. A lone ``[BOS]`` at position 0 would ask the decoder to continue from a
 state it never saw in training and would withhold the language token entirely.
 
-Phonology has no such gap: its decoder input is ``[BOS, ...phonemes, PAD...]`` with no
-language slot, so its ``[BOS]`` is at position 0 in both regimes.
+Phonology is laid out the same way, ``[LANG, BOS, ...phonemes, PAD...]`` in phoneme rows,
+and seeded the same way, with ``BridgeTokenizer.phon_start`` passed as ``phon_start``. So
+every test here runs on both modalities.
 
-Two things are pinned here and they are different claims.
+Two things are pinned here and they are different claims. The numbers under them were
+measured on orthography.
 
 **Register.** The seed is the same two positions training uses, so the decoder starts where it
 was taught to start. Measured on a model trained to memorise a closed 8-word list: a lone
@@ -33,7 +35,7 @@ import torch
 
 from bridge.domain.datamodels import BridgeInput, ModelConfig, VocabSpec
 from bridge.domain.model import Model
-from bridge.domain.model.model import WRITES_ORTH
+from bridge.domain.model.model import MODALITIES, PATHWAY_IO, PATHWAYS
 from bridge.domain.tokenizer import BridgeTokenizer
 
 WORDS = ["long", "pencil", "hello world"]
@@ -55,8 +57,34 @@ def model(tokenizer):
     return built
 
 
-def names(tokenizer, ids):
-    return [tokenizer.char_tokenizer.idx_2_char[int(i)] for i in ids]
+# Every (pathway, modality) pair in which the pathway writes the modality.
+WRITES = sorted((p, m) for m in MODALITIES for p in PATHWAYS if m in PATHWAY_IO[p][1])
+# The pathway that writes each modality without reading it, so with nothing of that
+# modality in its input.
+WRITES_WITHOUT_READING = {"orth": "p2o", "phon": "o2p"}
+
+
+def names(tokenizer, modality, ids):
+    """Token names of ``ids``. An orthographic language token is named by its bare code
+    and a phonological one by its code in brackets."""
+    if modality == "orth":
+        return [tokenizer.char_tokenizer.idx_2_char[int(i)] for i in ids]
+    return [list(tokenizer.phoneme_tokenizer.phoneme_table.row_index)[int(i)] for i in ids]
+
+
+def start_names(modality, *codes):
+    """The names of the two tokens a row starts with, for one row per language code."""
+    spelled = {"orth": "{}", "phon": "[{}]"}[modality]
+    return [[spelled.format(code), "[BOS]"] for code in codes]
+
+
+def starts_in(tokenizer, languages) -> dict:
+    """The start of each modality for one language code per row, as ``generate`` takes
+    them by keyword."""
+    return {
+        "orth_start": tokenizer.orth_start(languages),
+        "phon_start": tokenizer.phon_start(languages),
+    }
 
 
 @pytest.fixture(scope="module")
@@ -65,14 +93,14 @@ def inputs(tokenizer):
 
 
 @pytest.fixture(scope="module")
-def start(tokenizer):
-    """The start for rows with no language given, like ``WORDS``."""
-    return tokenizer.orth_start([None] * len(WORDS))
+def starts(tokenizer):
+    """The starts for rows with no language given, like ``WORDS``."""
+    return starts_in(tokenizer, [None] * len(WORDS))
 
 
-@pytest.mark.parametrize("pathway", sorted(WRITES_ORTH))
+@pytest.mark.parametrize(("pathway", "modality"), WRITES)
 def test_generation_opens_with_the_same_prefix_training_uses(
-    tokenizer, model, inputs, start, pathway
+    tokenizer, model, inputs, starts, pathway, modality
 ):
     """The claim, stated as the equality it is.
 
@@ -83,48 +111,50 @@ def test_generation_opens_with_the_same_prefix_training_uses(
     """
     target = tokenizer.encode_target(WORDS)
     assert target is not None
-    expected_prefix = target.orth.ids[:, :2]
-    assert torch.equal(start, expected_prefix), "orth_start must be the training prefix"
-
-    result = model.generate(
-        inputs, pathway, max_new_tokens=CAP, orth_start=start, deterministic=True
+    expected_prefix = getattr(target, modality).ids[:, :2]
+    assert torch.equal(starts[f"{modality}_start"], expected_prefix), (
+        f"{modality}_start must be the training prefix"
     )
 
-    assert torch.equal(result.orth_tokens[:, :2], expected_prefix), (
-        f"{pathway} opened with {result.orth_tokens[:, :2].tolist()}, "
-        f"training uses {expected_prefix.tolist()}"
+    result = model.generate(inputs, pathway, max_new_tokens=CAP, deterministic=True, **starts)
+
+    opened = getattr(result, f"{modality}_tokens")[:, :2]
+    assert torch.equal(opened, expected_prefix), (
+        f"{pathway} opened with {opened.tolist()}, training uses {expected_prefix.tolist()}"
     )
 
 
-def test_the_prefix_is_the_language_the_caller_asked_for(tokenizer, model):
+@pytest.mark.parametrize("modality", MODALITIES)
+def test_the_prefix_is_the_language_the_caller_asked_for(tokenizer, model, modality):
     """Conditioning, at the level this test can see it: the seed carries the caller's choice.
 
     Three languages over one input, so a seed that ignored the caller and hardcoded one
     token, or took the input's language, would fail: the input is English every time.
     Whether the trained model then *uses* the token is a question about training, measured
-    in decision record 0008 rather than here, because it needs a trained model and a
-    multilingual corpus.
+    for orthography in decision record 0008 rather than here, because it needs a trained
+    model and a multilingual corpus.
     """
     english = tokenizer.encode_input(["no"], ["EN"])
     seen = {}
     for language in (None, "EN", "ES"):
         result = model.generate(
             english,
-            "p2o",
+            WRITES_WITHOUT_READING[modality],
             max_new_tokens=CAP,
-            orth_start=tokenizer.orth_start([language]),
             deterministic=True,
+            **starts_in(tokenizer, [language]),
         )
-        seen[language] = names(tokenizer, result.orth_tokens[0, :2])
+        seen[language] = names(tokenizer, modality, getattr(result, f"{modality}_tokens")[0, :2])
 
     assert seen == {
-        None: ["--", "[BOS]"],
-        "EN": ["EN", "[BOS]"],
-        "ES": ["ES", "[BOS]"],
+        None: start_names(modality, "--")[0],
+        "EN": start_names(modality, "EN")[0],
+        "ES": start_names(modality, "ES")[0],
     }, seen
 
 
-def test_a_mixed_row_is_seeded_with_its_first_words_language(tokenizer, model):
+@pytest.mark.parametrize("modality", MODALITIES)
+def test_a_mixed_row_is_seeded_with_its_first_words_language(tokenizer, model, modality):
     """The seed is two positions, so it names one language: the first word's.
 
     Oracle: hand-written, and the target encoding. "no me" tagged ``ES EN`` and ``EN ES``
@@ -134,43 +164,47 @@ def test_a_mixed_row_is_seeded_with_its_first_words_language(tokenizer, model):
     """
     texts, languages = ["no me", "no me"], ["ES EN", "EN ES"]
     inputs = tokenizer.encode_input(texts, languages)
-    orth_start = tokenizer.orth_start(["ES", "EN"])
-    assert torch.equal(orth_start, tokenizer.encode_target(texts, languages).orth.ids[:, :2])
+    starts = starts_in(tokenizer, ["ES", "EN"])
+    target = getattr(tokenizer.encode_target(texts, languages), modality)
+    assert torch.equal(starts[f"{modality}_start"], target.ids[:, :2])
 
-    for pathway in sorted(WRITES_ORTH):
-        result = model.generate(
-            inputs, pathway, max_new_tokens=CAP, orth_start=orth_start, deterministic=True
-        )
-        assert [names(tokenizer, row[:2]) for row in result.orth_tokens] == [
-            ["ES", "[BOS]"],
-            ["EN", "[BOS]"],
-        ], pathway
+    for pathway in (p for p, m in WRITES if m == modality):
+        result = model.generate(inputs, pathway, max_new_tokens=CAP, deterministic=True, **starts)
+        opened = [
+            names(tokenizer, modality, row[:2]) for row in getattr(result, f"{modality}_tokens")
+        ]
+        assert opened == start_names(modality, "ES", "EN"), pathway
 
 
-def test_an_input_with_no_orthography_is_spelled_from_the_start_it_is_given(tokenizer, model):
-    """``p2o`` is the one pathway that writes orthography without reading any.
+@pytest.mark.parametrize("modality", MODALITIES)
+def test_an_input_without_a_modality_is_written_from_the_start_it_is_given(
+    tokenizer, model, modality
+):
+    """``p2o`` writes orthography without reading any, and ``o2p`` phonology.
 
-    Its input can carry phonology alone, and then nothing orthographic comes from the
-    input at all: the first two tokens are the start the caller passed, for each row.
+    The input can carry the other modality alone, and then nothing of the written one
+    comes from the input at all: the first two tokens are the start the caller passed,
+    for each row.
     """
-    phonology_only = BridgeInput(phon=tokenizer.encode_input(WORDS).phon)
-    assert phonology_only.orth is None
+    read = "phon" if modality == "orth" else "orth"
+    one_sided = BridgeInput(**{read: getattr(tokenizer.encode_input(WORDS), read)})
+    assert getattr(one_sided, modality) is None
 
-    orth_start = tokenizer.orth_start([None, "ES", "EN"])
     result = model.generate(
-        phonology_only, "p2o", max_new_tokens=CAP, orth_start=orth_start, deterministic=True
+        one_sided,
+        WRITES_WITHOUT_READING[modality],
+        max_new_tokens=CAP,
+        deterministic=True,
+        **starts_in(tokenizer, [None, "ES", "EN"]),
     )
 
-    assert [names(tokenizer, row[:2]) for row in result.orth_tokens] == [
-        ["--", "[BOS]"],
-        ["ES", "[BOS]"],
-        ["EN", "[BOS]"],
-    ]
+    opened = [names(tokenizer, modality, row[:2]) for row in getattr(result, f"{modality}_tokens")]
+    assert opened == start_names(modality, "--", "ES", "EN")
 
 
-@pytest.mark.parametrize("pathway", sorted(WRITES_ORTH))
+@pytest.mark.parametrize(("pathway", "modality"), WRITES)
 def test_the_probability_history_stays_aligned_with_the_tokens(
-    tokenizer, model, inputs, start, pathway
+    model, inputs, starts, pathway, modality
 ):
     """One distribution per emitted token, including the seeded ones.
 
@@ -179,12 +213,12 @@ def test_the_probability_history_stays_aligned_with_the_tokens(
     certain of the token actually seeded there, so this also catches a row built for the
     wrong token.
     """
-    result = model.generate(
-        inputs, pathway, max_new_tokens=CAP, orth_start=start, deterministic=True
-    )
+    result = model.generate(inputs, pathway, max_new_tokens=CAP, deterministic=True, **starts)
 
     for item, (tokens, history) in enumerate(
-        zip(result.orth_tokens, result.orth_probs, strict=True)
+        zip(
+            getattr(result, f"{modality}_tokens"), getattr(result, f"{modality}_probs"), strict=True
+        )
     ):
         assert len(history) <= tokens.shape[0]
         for position in range(2):
@@ -196,17 +230,22 @@ def test_the_probability_history_stays_aligned_with_the_tokens(
             assert row.sum().item() == pytest.approx(1.0)
 
 
-def test_seeding_the_decoder_directly_without_a_start_is_refused(model, inputs):
+@pytest.mark.parametrize("modality", MODALITIES)
+def test_seeding_the_decoder_directly_without_a_start_is_refused(model, inputs, modality):
     """``_generate`` is reachable on its own, and a missing start must say so.
 
     Silently falling back to a lone ``[BOS]`` would give any caller that bypasses
     ``generate`` a decoder started from a state it was never trained on.
     """
-    with pytest.raises(ValueError, match="needs orth_start"):
+    read = "phon" if modality == "orth" else "orth"
+    encoder_input = getattr(inputs, read)
+    with pytest.raises(ValueError, match=f"needs {modality}_start"):
         model._generate(
-            pathway="p2o",
-            phon_enc_input=inputs.phon.ids,
-            phon_enc_pad_mask=inputs.phon.pad_mask,
+            pathway=WRITES_WITHOUT_READING[modality],
             max_new_tokens=CAP,
             deterministic=True,
+            **{
+                f"{read}_enc_input": encoder_input.ids,
+                f"{read}_enc_pad_mask": encoder_input.pad_mask,
+            },
         )

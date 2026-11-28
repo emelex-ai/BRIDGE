@@ -232,8 +232,8 @@ class Model(nn.Module):
 
         A phoneme's embedding is the mean of its active features' embeddings. That is linear
         in the embedding weight, so the mean for *every* phoneme is one small matmul over the
-        98-row feature matrix, independent of batch size, after which embedding a batch is
-        a table lookup. The table is rebuilt each call because the weight trains.
+        feature matrix, independent of batch size, after which embedding a batch is a table
+        lookup. The table is rebuilt each call because the weight trains.
 
         Featureless phonemes (``phonreps.csv`` contains one, ``'_'``) embed to the zero
         vector rather than NaN.
@@ -499,8 +499,8 @@ class Model(nn.Module):
         max_new_tokens: int,
         deterministic: bool,
     ) -> tuple[list[list[torch.Tensor]], torch.Tensor]:
-        """Write phonology from ``generated_phon_tokens``, the ``(batch, 1)`` ``[BOS]`` row
-        id every row starts from. See :meth:`_decoder_loop`."""
+        """Write phonology from ``generated_phon_tokens``, the ``(batch, 2)``
+        ``[LANG, BOS]`` start of every row. See :meth:`_decoder_loop`."""
 
         def write(state: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
             log_probs = self._phon_log_probs(state)
@@ -613,6 +613,7 @@ class Model(nn.Module):
         phon_enc_input: torch.Tensor | None = None,
         phon_enc_pad_mask: torch.Tensor | None = None,
         orth_start: torch.Tensor | None = None,
+        phon_start: torch.Tensor | None = None,
         *,
         max_new_tokens: int,
         deterministic: bool = False,
@@ -634,6 +635,7 @@ class Model(nn.Module):
             phon_enc_input,
             phon_enc_pad_mask,
             orth_start,
+            phon_start,
             max_new_tokens,
         )
 
@@ -642,11 +644,6 @@ class Model(nn.Module):
         # its model back in a mode it did not choose, with nothing raised and nothing logged.
         was_training = self.training
         self.eval()
-
-        # Validation above guarantees the pathway's own modality is present.
-        batch_size = (
-            orth_enc_input.size(0) if orth_enc_input is not None else phon_enc_input.size(0)  # type: ignore[union-attr]
-        )
 
         with torch.no_grad():
             # `_validate_generate_input` has already enforced which inputs are
@@ -673,29 +670,21 @@ class Model(nn.Module):
                 "phon_tokens": None,
             }
 
+            # Each modality is seeded with the prefix training uses, [LANG, BOS], rather
+            # than a lone [BOS]. Training puts [BOS] at decoder position 1, so a lone [BOS]
+            # at position 0 asks the decoder to continue from a state it never saw, with
+            # the language token it conditions on absent entirely. See docs/decisions/0008.
             if pathway in WRITES_PHON:
-                phon_start = torch.full(
-                    (batch_size, 1),
-                    self.model_config.vocab.phon_bos_row,
-                    dtype=torch.long,
-                    device=self.device,
-                )
+                assert phon_start is not None
                 output["phon_probs"], output["phon_tokens"] = self.phonology_decoder_loop(
                     phon_start, global_encoding, max_new_tokens, deterministic
                 )
 
             if pathway in WRITES_ORTH:
                 assert orth_start is not None
-                # Seeded with the prefix training uses, [LANG, BOS], rather than a lone
-                # [BOS]. Training puts [BOS] at decoder position 1, so a lone [BOS] at
-                # position 0 asks the decoder to continue from a state it never saw, with
-                # the language token it conditions on absent entirely. See
-                # docs/decisions/0008.
-                orth_probs, orth_tokens = self.orthography_decoder_loop(
+                output["orth_probs"], output["orth_tokens"] = self.orthography_decoder_loop(
                     orth_start, global_encoding, max_new_tokens, deterministic
                 )
-                output["orth_probs"] = orth_probs
-                output["orth_tokens"] = orth_tokens
 
             self.train(was_training)
             return output
@@ -707,6 +696,7 @@ class Model(nn.Module):
         *,
         max_new_tokens: int,
         orth_start: torch.Tensor | None = None,
+        phon_start: torch.Tensor | None = None,
         deterministic: bool = False,
     ) -> GenerationOutput:
         """
@@ -715,13 +705,13 @@ class Model(nn.Module):
         Reads the modalities of ``inputs`` that ``pathway`` reads and hands them to
         :meth:`_generate`, then wraps the result in a validated :class:`GenerationOutput`.
         Nothing about the output comes from anywhere else: there is no target here, and
-        the language orthography starts in is the caller's to name.
+        the language each modality starts in is the caller's to name.
 
         Args:
             inputs: What the encoders read, from ``BridgeTokenizer.encode_input``.
             pathway: The generation pathway to use.
             max_new_tokens: The most tokens to write after the start of each sequence,
-                which is ``[LANG, BOS]`` for orthography and ``[BOS]`` for phonology. A
+                which is ``[LANG, BOS]`` in both modalities. A
                 positive int, and required: no length is built into the model, so there
                 is none to fall back on. A sequence stops at ``[EOS]`` or at this cap,
                 whichever comes first. One that reaches the cap ends without ``[EOS]``,
@@ -731,9 +721,10 @@ class Model(nn.Module):
                 Sizing it: orthography of ``n`` characters, spaces included, takes
                 ``n + 1`` tokens, the last being ``[EOS]``, and one more for each change
                 of language. Phonology takes one for each phoneme and each gap between
-                words, and one for ``[EOS]``. The cap bounds cost as well as length: the
-                batch is dense and every step decodes the whole prefix, so one row that
-                never ends runs every row to the cap.
+                words, one for ``[EOS]``, and one more for each change of language. The
+                cap bounds cost as well as length: the batch is dense and every step
+                decodes the whole prefix, so one row that never ends runs every row to the
+                cap.
 
                 Telling a cut row: an orthographic row is finished when it holds
                 ``orth_eos_id``, and a phonological row when it holds ``phon_eos_row``. A
@@ -744,6 +735,9 @@ class Model(nn.Module):
                 of the first word written; any later change of language is the decoder's
                 to emit. Required by a pathway that writes orthography, and not read by
                 one that does not.
+            phon_start: The same for the phonological decoder, from
+                ``BridgeTokenizer.phon_start``. Required by a pathway that writes
+                phonology, and not read by one that does not.
             deterministic: Greedy when True, sampled when False.
 
         Returns:
@@ -752,8 +746,8 @@ class Model(nn.Module):
         Raises:
             TypeError: If ``inputs`` is not a :class:`BridgeInput`.
             ValueError: If ``pathway`` reads a modality ``inputs`` does not carry, or
-                writes orthography and ``orth_start`` is missing, or ``max_new_tokens``
-                is not a positive int.
+                writes a modality whose start is missing, or ``max_new_tokens`` is not a
+                positive int.
         """
         if not isinstance(inputs, BridgeInput):
             raise TypeError(
@@ -771,6 +765,7 @@ class Model(nn.Module):
         generation_results = self._generate(
             pathway=pathway,
             orth_start=orth_start if pathway in WRITES_ORTH else None,
+            phon_start=phon_start if pathway in WRITES_PHON else None,
             max_new_tokens=max_new_tokens,
             deterministic=deterministic,
             **tensors,
@@ -831,10 +826,11 @@ class Model(nn.Module):
         phon_enc_input: torch.Tensor | None,
         phon_enc_pad_mask: torch.Tensor | None,
         orth_start: torch.Tensor | None,
+        phon_start: torch.Tensor | None,
         max_new_tokens: int,
     ) -> None:
-        """Check the encoder inputs against what ``pathway`` reads, the orthographic start
-        against what it writes, and the cap on how much it may write.
+        """Check the encoder inputs against what ``pathway`` reads, the start of each
+        modality it writes, and the cap on how much it may write.
 
         Driven by :data:`PATHWAY_IO`, not by a branch per pathway, so every pathway gets
         the same checks on whatever it reads and writes.
@@ -866,10 +862,11 @@ class Model(nn.Module):
                 )
             self._validate_encoder_inputs(modality, ids, mask)
 
-        if "orth" in PATHWAY_IO[pathway][1]:
-            ids = orth_enc_input if orth_enc_input is not None else phon_enc_input
-            assert ids is not None
-            self._validate_orth_start(pathway, orth_start, ids.size(0))
+        ids = orth_enc_input if orth_enc_input is not None else phon_enc_input
+        assert ids is not None
+        for modality, start in (("orth", orth_start), ("phon", phon_start)):
+            if modality in PATHWAY_IO[pathway][1]:
+                self._validate_start(pathway, modality, start, ids.size(0))
 
         # The type itself, not `isinstance`: `True` is an int to Python and would cap every
         # sequence at one token.
@@ -880,32 +877,37 @@ class Model(nn.Module):
                 f"({type(max_new_tokens).__name__})"
             )
 
-    def _validate_orth_start(
-        self, pathway: str, orth_start: torch.Tensor | None, batch_size: int
+    def _validate_start(
+        self, pathway: str, modality: str, start: torch.Tensor | None, batch_size: int
     ) -> None:
-        """The orthographic decoder's start is ``[LANG, BOS]`` for every row of the batch.
+        """A decoder's start is ``[LANG, BOS]`` for every row of the batch.
 
         The caller builds it, so it is checked like any other input. Only its shape, type,
         placement and range are: which language it names is the caller's choice.
         """
-        if orth_start is None:
+        name = f"{modality}_start"
+        written = {"orth": "orthography", "phon": "phonology"}[modality]
+        id_space = (
+            self.orthographic_vocabulary_size
+            if modality == "orth"
+            else self.phon_feature_matrix.shape[0]
+        )
+        if start is None:
             raise ValueError(
-                f"pathway {pathway!r} writes orthography, so it needs orth_start, the "
+                f"pathway {pathway!r} writes {written}, so it needs {name}, the "
                 "[LANG, BOS] rows naming the language the output starts in. Build it with "
-                "BridgeTokenizer.orth_start([...]), one language code per row."
+                f"BridgeTokenizer.{name}([...]), one language code per row."
             )
-        if not isinstance(orth_start, torch.Tensor):
-            raise ValueError(f"orth_start must be a torch.Tensor, got {type(orth_start)}")
-        if orth_start.dtype not in (torch.long, torch.int):
+        if not isinstance(start, torch.Tensor):
+            raise ValueError(f"{name} must be a torch.Tensor, got {type(start)}")
+        if start.dtype not in (torch.long, torch.int):
+            raise ValueError(f"{name} must have dtype torch.long or torch.int, got {start.dtype}")
+        if start.shape != (batch_size, 2):
             raise ValueError(
-                f"orth_start must have dtype torch.long or torch.int, got {orth_start.dtype}"
+                f"{name} must be ({batch_size}, 2), one [LANG, BOS] row per input row, "
+                f"got {tuple(start.shape)}"
             )
-        if orth_start.shape != (batch_size, 2):
-            raise ValueError(
-                f"orth_start must be ({batch_size}, 2), one [LANG, BOS] row per input row, "
-                f"got {tuple(orth_start.shape)}"
-            )
-        if orth_start.device != self.device:
-            raise ValueError(f"orth_start must be on device {self.device}, got {orth_start.device}")
-        if torch.any(orth_start < 0) or torch.any(orth_start >= self.orthographic_vocabulary_size):
-            raise ValueError(f"orth_start ids must lie in [0, {self.orthographic_vocabulary_size})")
+        if start.device != self.device:
+            raise ValueError(f"{name} must be on device {self.device}, got {start.device}")
+        if torch.any(start < 0) or torch.any(start >= id_space):
+            raise ValueError(f"{name} ids must lie in [0, {id_space})")

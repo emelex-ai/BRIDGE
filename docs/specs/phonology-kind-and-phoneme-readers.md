@@ -191,7 +191,7 @@ Three things follow.
 
 ## 3. A language token for phonology (PR 2)
 
-**What exists.** Orthography opens with a language token and writes one again where the language changes. Phonology carries none, so `o2p` and `p2p` cannot be told which language to write. 1084 spellings are in both shipped lexicons, and 1065 of them have different phonemes in the two: "no" is `N OW1` in English and `N AO1` in Spanish. Counted on CPU, first pronunciations, case folded.
+**What exists.** Orthography opens with a language token and writes one again where the language changes. Phonology carries none. For reading a word aloud in its own language that costs nothing: the orthographic input already opens with the language of its first word, and the decoder reads it through the global memory. The limit is an output language the input does not settle. 1084 spellings are in both shipped lexicons, and 1065 of them have different phonemes in the two: "no" is `N OW1` in English and `N AO1` in Spanish. Asked to read the English spelling and say the Spanish word, the decoder has nothing that names Spanish. Counted on CPU, first pronunciations, case folded.
 
 **The change.** Phonology takes the layout orthography has.
 
@@ -200,14 +200,14 @@ input.phon.ids       [EN] [BOS] K AE1 T [EOS]
 target.phon.ids      [EN] [BOS] K AE1 T
 target.phon.labels   [BOS] K AE1 T [EOS]
 
-a mixed row          [EN] [BOS] ... IH1 Z [SPC] [ES] G AA1 T AO0 [EOS]
+a mixed row          [EN] [BOS] ... IH1 Z [SPC] [ES] G AA0 T AO0 [EOS]
 ```
 
 - **Three special tokens join the table:** `[--]`, `[EN]` and `[ES]`, at rows 98 to 100, after every existing row. Each gets its own embedding row, as the other special tokens have. No existing id moves, and `phonreps.csv` is not edited. The rule that `[PAD]` is the last special column ([phonreps.py:35](../../bridge/core/phonreps.py#L35)) exists because labels drop that column. After PR 1 no label is a feature vector, so the rule goes.
 - **The kinds gain `[BOS]`, `[EN]` and `[ES]`.** A switch of language is then a label the decoder is trained to emit, as in orthography. `[--]` only ever opens a row, so it is never a label.
 - **`generate` takes `phon_start`,** the `(batch, 2)` `[LANG, BOS]` rows that `BridgeTokenizer.phon_start(languages)` builds. It is required when the pathway writes phonology, as `orth_start` is for orthography. `op2op` takes both (decision 10).
 - **Sizing `max_new_tokens`.** One token for each phoneme, one for each gap between words, one for `[EOS]`, and one more for each change of language.
-- **Accuracy comes as two pairs,** as it does for orthography: every scored token, and a `_without_switches` pair that leaves language tokens out. `VocabSpec` gains `phon_language_rows`.
+- **Accuracy comes as two pairs,** as it does for orthography: every scored token, and a `_without_switches` pair that leaves language tokens out. The table names the language tokens, so nothing is added to `VocabSpec`.
 - **The table fingerprint moves,** since the table grows.
 
 By arithmetic on the shipped shapes, a default model then holds 625955 scalars in 169 tensors.
@@ -251,7 +251,7 @@ Each is shown to fail on a planted defect before it is trusted.
 Each PR is done when the suite, `mypy` and `ruff` pass, the documents above are true, and:
 
 - **PR 1.** The comparison of section 2 is run again on the shipped code, against the commit before it, with the same words, seeds and steps. The seven new tests pass, each with its planted defect caught. All five pathways train one step, evaluate and generate on CPU and on the GPU.
-- **PR 2.** A model is trained on `o2p` over the spellings both lexicons hold, each under both languages. It is then asked for each spelling under each language. The run reports how often it writes the pronunciation of the language named, against a model at the PR 1 commit, which cannot be told. Every single-language row encodes to the ids it had, with the language token and nothing else added, compared exactly.
+- **PR 2.** A model is trained on `o2p` over the spellings both lexicons hold. Each spelling is read as English and taught twice, once to say the English pronunciation and once the Spanish, so the input does not settle the output language. It is then asked for each spelling under each start. The run reports how often it writes the pronunciation of the language named. A model at the PR 1 commit has no start to be given and writes one answer for each input, so it can be right on at most half of them. Every single-language row encodes to the ids it had, with the language token and nothing else added, compared exactly.
 
 ## 6. Decisions
 

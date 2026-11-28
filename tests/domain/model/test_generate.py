@@ -3,13 +3,16 @@
 Every pathway, exercised through the public :meth:`Model.generate` entry point. The
 assertions are structural: which fields a pathway populates, what shapes they carry, that
 a deterministic run repeats, and what generation reads. It reads a ``BridgeInput``, the
-``max_new_tokens`` that caps what it writes and, on a pathway that writes orthography,
-the ``orth_start`` the caller names the output language with. It reads nothing else, and
-each of those is checked from both sides: what it must respond to, and what it must not.
+``max_new_tokens`` that caps what it writes and, for each modality the pathway writes,
+the start the caller names the output language with: ``orth_start`` or ``phon_start``. It
+reads nothing else, and each of those is checked from both sides: what it must respond to,
+and what it must not.
 What the cap does is pinned in ``tests/domain/model/test_max_new_tokens.py``, that
 generation agrees with teacher forcing in ``tests/domain/model/test_any_length.py``, and
 the per-step mechanics in ``tests/domain/model/test_decoder_loops.py``.
 """
+
+import inspect
 
 import pytest
 import torch
@@ -22,7 +25,7 @@ from bridge.domain.datamodels import (
     VocabSpec,
 )
 from bridge.domain.model import Model
-from bridge.domain.model.model import PATHWAY_IO, PATHWAYS, WRITES_ORTH
+from bridge.domain.model.model import MODALITIES, PATHWAY_IO, PATHWAYS
 from bridge.domain.tokenizer import BridgeTokenizer
 
 TOKENIZER = BridgeTokenizer()
@@ -42,6 +45,22 @@ PRODUCES = {
     "o2o": ORTH_FIELDS,
     "op2op": ORTH_FIELDS + PHON_FIELDS,
 }
+FIELDS = {"orth": ORTH_FIELDS, "phon": PHON_FIELDS}
+# The modality as a message about its start spells it.
+WRITTEN = {"orth": "orthography", "phon": "phonology"}
+# Every (pathway, modality) pair in which the pathway writes the modality, and every one
+# in which it does not.
+WRITES = [(p, m) for m in MODALITIES for p in PATHWAYS if m in PATHWAY_IO[p][1]]
+DOES_NOT_WRITE = [(p, m) for m in MODALITIES for p in PATHWAYS if m not in PATHWAY_IO[p][1]]
+
+
+def starts_in(languages) -> dict:
+    """The start of each modality for one language code per row, as ``generate`` takes
+    them by keyword."""
+    return {
+        "orth_start": TOKENIZER.orth_start(languages),
+        "phon_start": TOKENIZER.phon_start(languages),
+    }
 
 
 @pytest.fixture(scope="module")
@@ -60,16 +79,14 @@ def inputs():
 
 
 @pytest.fixture(scope="module")
-def start():
-    return TOKENIZER.orth_start(LANGUAGES)
+def starts():
+    return starts_in(LANGUAGES)
 
 
 @pytest.fixture(scope="module")
-def generated(model, inputs, start):
+def generated(model, inputs, starts):
     return {
-        pathway: model.generate(
-            inputs, pathway, max_new_tokens=CAP, orth_start=start, deterministic=True
-        )
+        pathway: model.generate(inputs, pathway, max_new_tokens=CAP, deterministic=True, **starts)
         for pathway in PATHWAYS
     }
 
@@ -113,25 +130,23 @@ def test_generated_batches_keep_their_alignment(generated, pathway):
 
 
 @pytest.mark.parametrize("pathway", sorted(PRODUCES))
-def test_deterministic_generation_repeats(model, inputs, start, generated, pathway):
+def test_deterministic_generation_repeats(model, inputs, starts, generated, pathway):
     first = generated[pathway]
-    second = model.generate(
-        inputs, pathway, max_new_tokens=CAP, orth_start=start, deterministic=True
-    )
+    second = model.generate(inputs, pathway, max_new_tokens=CAP, deterministic=True, **starts)
     assert first is not second
 
     for field in PRODUCES[pathway]:
         assert same(getattr(first, field), getattr(second, field)), f"{pathway}/{field}"
 
 
-def test_an_unknown_pathway_is_rejected(model, inputs, start):
+def test_an_unknown_pathway_is_rejected(model, inputs, starts):
     with pytest.raises(ValueError, match="Invalid pathway"):
-        model.generate(inputs, "nonsense", max_new_tokens=CAP, orth_start=start, deterministic=True)
+        model.generate(inputs, "nonsense", max_new_tokens=CAP, deterministic=True, **starts)
 
 
 @pytest.mark.parametrize("pathway", PATHWAYS)
 def test_generation_responds_to_each_modality_it_reads_and_to_no_other(
-    model, inputs, start, generated, pathway
+    model, inputs, starts, generated, pathway
 ):
     """Oracle: ``PATHWAY_IO``, the table of what each pathway reads.
 
@@ -146,7 +161,7 @@ def test_generation_responds_to_each_modality_it_reads_and_to_no_other(
         assert not torch.equal(rolled.ids, part.ids), "the roll must change the rows"
         other = {"orth": inputs.orth, "phon": inputs.phon, modality: rolled}
         moved = model.generate(
-            BridgeInput(**other), pathway, max_new_tokens=CAP, orth_start=start, deterministic=True
+            BridgeInput(**other), pathway, max_new_tokens=CAP, deterministic=True, **starts
         )
 
         changed = not torch.equal(moved.global_encoding, base.global_encoding)
@@ -184,12 +199,10 @@ def test_a_target_changes_nothing_generation_returns(model, pathway, tmp_path):
     assert not same(batches["same"].target.orth.ids, batches["other"].target.orth.ids)
     assert not same(batches["same"].target.phon.ids, batches["other"].target.phon.ids)
 
-    orth_start = TOKENIZER.orth_start(["ES", "ES", "EN"])
+    starts = starts_in(["ES", "ES", "EN"])
     outputs = [
         fields(
-            model.generate(
-                batch.input, pathway, max_new_tokens=CAP, orth_start=orth_start, deterministic=True
-            )
+            model.generate(batch.input, pathway, max_new_tokens=CAP, deterministic=True, **starts)
         )
         for batch in batches.values()
     ]
@@ -198,19 +211,19 @@ def test_a_target_changes_nothing_generation_returns(model, pathway, tmp_path):
         assert outputs[0][field] is not None
 
 
-def test_generation_takes_an_input_and_refuses_anything_else(model, inputs, start):
+def test_generation_takes_an_input_and_refuses_anything_else(model, inputs, starts):
     """Oracle: the rule. A target, or a whole batch, is not what an encoder reads, and
     handing one over raises instead of running on whichever tensors fit."""
     target = TOKENIZER.encode_target(WORDS, LANGUAGES)
     for wrong in (target, BridgeBatch(input=inputs, target=target), None, inputs.orth):
         with pytest.raises(TypeError, match="generate reads a BridgeInput, got"):
-            model.generate(wrong, "o2o", max_new_tokens=CAP, orth_start=start, deterministic=True)
+            model.generate(wrong, "o2o", max_new_tokens=CAP, deterministic=True, **starts)
 
 
 @pytest.mark.parametrize("pathway", PATHWAYS)
 @pytest.mark.parametrize("missing", ["orth", "phon"])
 def test_a_pathway_reading_a_modality_the_input_lacks_raises_naming_both(
-    model, inputs, start, generated, pathway, missing
+    model, inputs, starts, generated, pathway, missing
 ):
     """Oracle: ``PATHWAY_IO``. An input carrying one modality runs on the pathways that
     read only that one, and every other pathway refuses it at the boundary, naming the
@@ -221,12 +234,10 @@ def test_a_pathway_reading_a_modality_the_input_lacks_raises_naming_both(
     if missing in PATHWAY_IO[pathway][0]:
         message = f"pathway '{pathway}' reads {missing}, which this input does not carry"
         with pytest.raises(ValueError, match=message):
-            model.generate(
-                one_sided, pathway, max_new_tokens=CAP, orth_start=start, deterministic=True
-            )
+            model.generate(one_sided, pathway, max_new_tokens=CAP, deterministic=True, **starts)
     else:
         partial = model.generate(
-            one_sided, pathway, max_new_tokens=CAP, orth_start=start, deterministic=True
+            one_sided, pathway, max_new_tokens=CAP, deterministic=True, **starts
         )
         assert same(fields(generated[pathway]), fields(partial))
 
@@ -236,98 +247,131 @@ def test_a_nonword_is_read_through_its_spelling(model):
     pathways that read orthography alone and is refused by name on the other three."""
     nonwords = TOKENIZER.encode_input(["zxqvk", "blorf wug"], ["EN", "EN"])
     assert nonwords.phon is None
-    orth_start = TOKENIZER.orth_start(["EN", "EN"])
+    starts = starts_in(["EN", "EN"])
 
-    assert (
-        model.generate(nonwords, "o2p", max_new_tokens=CAP, deterministic=True).phon_tokens
-        is not None
-    )
-    spelled = model.generate(
-        nonwords, "o2o", max_new_tokens=CAP, orth_start=orth_start, deterministic=True
-    )
+    spoken = model.generate(nonwords, "o2p", max_new_tokens=CAP, deterministic=True, **starts)
+    assert spoken.phon_tokens.shape[0] == 2
+    spelled = model.generate(nonwords, "o2o", max_new_tokens=CAP, deterministic=True, **starts)
     assert spelled.orth_tokens.shape[0] == 2
     for pathway in ("p2o", "p2p", "op2op"):
         with pytest.raises(ValueError, match=f"pathway '{pathway}' reads phon"):
-            model.generate(
-                nonwords, pathway, max_new_tokens=CAP, orth_start=orth_start, deterministic=True
-            )
+            model.generate(nonwords, pathway, max_new_tokens=CAP, deterministic=True, **starts)
 
 
-@pytest.mark.parametrize("pathway", WRITES_ORTH)
-def test_orth_start_is_the_first_two_orthographic_tokens(model, inputs, pathway):
+# What each start holds for the codes ES, EN and none, written out by hand. Orthography:
+# 8, 7 and 6 are ``ES``, ``EN`` and ``--``, and 0 is ``[BOS]``. Phonology: rows 100, 99 and
+# 98 are ``[ES]``, ``[EN]`` and ``[--]``, and row 86 is ``[BOS]``.
+START_IDS = {"orth": [[8, 0], [7, 0], [6, 0]], "phon": [[100, 86], [99, 86], [98, 86]]}
+
+
+@pytest.mark.parametrize(("pathway", "modality"), WRITES)
+def test_a_start_is_the_first_two_tokens_its_modality_writes(model, inputs, pathway, modality):
     """Oracle: analytic. Whatever is asked for comes back as columns 0 and 1, so the
     output language is the caller's choice and the input's language is not consulted:
     the input rows are all English, and each is started in a different language."""
-    orth_start = TOKENIZER.orth_start(["ES", "EN", None])
-    output = model.generate(
-        inputs, pathway, max_new_tokens=CAP, orth_start=orth_start, deterministic=True
-    )
-    assert torch.equal(output.orth_tokens[:, :2], orth_start)
-    assert output.orth_tokens[:, :2].tolist() == [[8, 0], [7, 0], [6, 0]]
+    starts = starts_in(["ES", "EN", None])
+    output = model.generate(inputs, pathway, max_new_tokens=CAP, deterministic=True, **starts)
+
+    tokens = getattr(output, f"{modality}_tokens")
+    assert torch.equal(tokens[:, :2], starts[f"{modality}_start"])
+    assert tokens[:, :2].tolist() == START_IDS[modality]
 
 
-@pytest.mark.parametrize("pathway", WRITES_ORTH)
-def test_changing_orth_start_changes_only_what_orthography_follows(
-    model, inputs, generated, pathway
+@pytest.mark.parametrize(("pathway", "modality"), WRITES)
+def test_changing_a_start_changes_only_what_its_modality_writes(
+    model, inputs, starts, generated, pathway, modality
 ):
-    """Oracle: invariant. The start feeds the orthographic decoder and nothing else, so a
-    different start leaves the encoding and every phonological field bitwise alike."""
+    """Oracle: invariant. A start feeds its own decoder and nothing else, so a different
+    start leaves the encoding and every field of the other modality bitwise alike.
+
+    The decoder reads it: the first distribution written, at index 2 of a row's history,
+    differs between the two starts on every row. Indices 0 and 1 are placeholders for the
+    start itself and would differ whatever the decoder did.
+    """
+    name = f"{modality}_start"
+    spanish_start = starts_in(["ES"] * 3)[name]
     english = fields(generated[pathway])  # every row started in English
     spanish = fields(
         model.generate(
             inputs,
             pathway,
             max_new_tokens=CAP,
-            orth_start=TOKENIZER.orth_start(["ES"] * 3),
             deterministic=True,
+            **{**starts, name: spanish_start},
         )
     )
 
-    assert not same(english["orth_tokens"][:, 0], spanish["orth_tokens"][:, 0])
-    assert not same(english["orth_probs"], spanish["orth_probs"])
-    for field in ("global_encoding", *PHON_FIELDS):
+    tokens, probs = FIELDS[modality]
+    assert not same(english[tokens][:, 0], spanish[tokens][:, 0])
+    for in_english, in_spanish in zip(english[probs], spanish[probs], strict=True):
+        assert not torch.equal(in_english[2], in_spanish[2])
+    other = "phon" if modality == "orth" else "orth"
+    for field in ("global_encoding", *FIELDS[other]):
         assert same(english[field], spanish[field]), field
 
 
 @pytest.mark.parametrize(
-    ("pathway", "carried"),
-    [*((pathway, "both") for pathway in WRITES_ORTH), ("p2o", "phon"), ("o2o", "orth")],
+    ("pathway", "modality", "carried"),
+    [
+        *((pathway, modality, "both") for pathway, modality in WRITES),
+        ("p2o", "orth", "phon"),
+        ("o2o", "orth", "orth"),
+        ("o2p", "phon", "orth"),
+        ("p2p", "phon", "phon"),
+    ],
 )
-def test_a_pathway_that_writes_orthography_requires_orth_start(model, inputs, pathway, carried):
+def test_a_pathway_requires_the_start_of_each_modality_it_writes(
+    model, inputs, starts, pathway, modality, carried
+):
     """Oracle: the rule. Nothing about the output is taken from the input in silence, so
-    leaving the start out raises, naming the pathway and how to build one, whatever the
-    input carries: both modalities, phonemes alone or a spelling alone. The model is
-    left in the mode it was in."""
+    leaving a start out raises, naming the pathway, the start and how to build one,
+    whatever the input carries: both modalities, phonemes alone or a spelling alone. The
+    other modality's start is given, so on ``op2op`` the one left out is the one named.
+    The model is left in the mode it was in."""
+    name = f"{modality}_start"
     given = inputs if carried == "both" else BridgeInput(**{carried: getattr(inputs, carried)})
+    others = {key: value for key, value in starts.items() if key != name}
     model.train()
     try:
         with pytest.raises(ValueError) as raised:
-            model.generate(given, pathway, max_new_tokens=CAP, deterministic=True)
+            model.generate(given, pathway, max_new_tokens=CAP, deterministic=True, **others)
         assert model.training
     finally:
         model.eval()
     message = str(raised.value)
-    assert f"pathway {pathway!r} writes orthography" in message
-    assert "orth_start" in message and "BridgeTokenizer.orth_start" in message
+    assert f"pathway {pathway!r} writes {WRITTEN[modality]}" in message
+    assert f"needs {name}" in message and f"BridgeTokenizer.{name}" in message
 
 
-@pytest.mark.parametrize("pathway", sorted(set(PATHWAYS) - set(WRITES_ORTH)))
-def test_a_pathway_that_writes_no_orthography_does_not_read_orth_start(
-    model, inputs, start, pathway
+@pytest.mark.parametrize(("pathway", "modality"), DOES_NOT_WRITE)
+def test_a_pathway_does_not_read_the_start_of_a_modality_it_does_not_write(
+    model, inputs, starts, pathway, modality
 ):
     """Oracle: invariant. With a start, with another, or with none, the output is the same."""
-    without = fields(model.generate(inputs, pathway, max_new_tokens=CAP, deterministic=True))
-    for orth_start in (start, TOKENIZER.orth_start(["ES"] * 3)):
+    name = f"{modality}_start"
+    others = {key: value for key, value in starts.items() if key != name}
+    without = fields(
+        model.generate(inputs, pathway, max_new_tokens=CAP, deterministic=True, **others)
+    )
+    for start in (starts[name], starts_in(["ES"] * 3)[name]):
         with_start = fields(
             model.generate(
-                inputs, pathway, max_new_tokens=CAP, orth_start=orth_start, deterministic=True
+                inputs, pathway, max_new_tokens=CAP, deterministic=True, **others, **{name: start}
             )
         )
         assert same(without, with_start)
 
 
-def test_everything_after_the_pathway_is_keyword_only(model, inputs, start):
-    """Oracle: the signature. A positional third argument would be read as the cap, the
+def test_everything_after_the_pathway_is_keyword_only(model, inputs, starts):
+    """Oracle: the signature. A positional third argument would be read as the cap, a
     start or the sampling mode depending on the order they were written in."""
+    parameters = inspect.signature(Model.generate).parameters
+    assert [name for name in parameters][:3] == ["self", "inputs", "pathway"]
+    assert {
+        name
+        for name, parameter in parameters.items()
+        if parameter.kind is inspect.Parameter.KEYWORD_ONLY
+    } == {"max_new_tokens", "orth_start", "phon_start", "deterministic"}
+
     with pytest.raises(TypeError, match="positional"):
-        model.generate(inputs, "o2o", CAP, start, True)
+        model.generate(inputs, "o2o", CAP, starts["orth_start"], starts["phon_start"], True)

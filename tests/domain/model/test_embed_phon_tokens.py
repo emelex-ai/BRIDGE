@@ -46,11 +46,13 @@ def test_row_ids_embed_as_the_mean_of_that_phonemes_features(model):
         assert torch.allclose(out[row, 0], expected, atol=1e-6), f"row {row}"
 
 
-@pytest.mark.parametrize("token", ["[BOS]", "[EOS]", "[UNK]", "[SPC]", "[PAD]"])
-def test_a_special_token_embeds_as_its_own_row_of_the_embedding(model, token):
-    """Oracle: analytic. A special token has one column of its own and no phonetic
-    feature, so its embedding is that one row of ``phonology_embedding``, and no
-    phoneme's features enter it. Every padded position relies on this for ``[PAD]``."""
+@pytest.mark.parametrize(
+    "token", ["[BOS]", "[EOS]", "[UNK]", "[SPC]", "[PAD]", "[--]", "[EN]", "[ES]"]
+)
+def test_a_special_or_language_token_embeds_as_its_own_row_of_the_embedding(model, token):
+    """Oracle: analytic. A special token or a language token has one column of its own and
+    no phonetic feature, so its embedding is that one row of ``phonology_embedding``, and
+    no phoneme's features enter it. Every padded position relies on this for ``[PAD]``."""
     out = model.embed_phon_tokens(torch.tensor([[TABLE.row_index[token]]]))
     assert torch.allclose(
         out[0, 0], model.phonology_embedding.weight[TABLE.feature_of(token)], atol=1e-6
@@ -89,11 +91,11 @@ def test_featureless_phoneme_embeds_to_zero_not_nan(model):
     assert torch.equal(out[0, 0], torch.zeros(D_MODEL))
 
 
-@pytest.mark.parametrize("name", ["[EOS]", "[SPC]", "K", "AE1"])
+@pytest.mark.parametrize("name", ["[EOS]", "[SPC]", "[--]", "[ES]", "K", "AE1"])
 def test_gradient_reaches_a_tokens_own_feature_rows_and_no_others(model, name):
     """Oracle: analytic. The table path routes gradient back through the feature matrix,
-    to the rows of the features the token has. So a special token trains no phonetic
-    feature's embedding, and a phoneme trains no special token's."""
+    to the rows of the features the token has. So a special token or a language token
+    trains no phonetic feature's embedding, and a phoneme trains neither's."""
     model.zero_grad(set_to_none=True)
     row = TABLE.row_index[name]
     model.embed_phon_tokens(torch.tensor([[row]])).sum().backward()

@@ -188,12 +188,10 @@ def test_the_global_memory_defaults_to_two_rows(shared_tokenizer):
 
     model = Model(config).eval()
     inputs = shared_tokenizer.encode_input(["cat", "dog"])
+    phon_start = shared_tokenizer.phon_start([None, None])
     assert model.global_embedding.shape == (1, 2, config.d_model)
-    assert model.generate(inputs, "o2p", max_new_tokens=1).global_encoding.shape == (
-        2,
-        2,
-        config.d_model,
-    )
+    generated = model.generate(inputs, "o2p", max_new_tokens=1, phon_start=phon_start)
+    assert generated.global_encoding.shape == (2, 2, config.d_model)
 
 
 def test_exactly_the_sizes_at_or_above_their_floor_validate():
@@ -254,7 +252,15 @@ def test_a_model_with_every_size_at_its_floor_runs_every_pathway(
 
     model.eval()
     inputs = shared_tokenizer.encode_input(["cat", "dog"])
-    start = shared_tokenizer.orth_start([None, None])
+    orth_start = shared_tokenizer.orth_start([None, None])
+    phon_start = shared_tokenizer.phon_start([None, None])
     with torch.no_grad():
         for pathway in PATHWAYS:
-            model.generate(inputs, pathway, max_new_tokens=8, orth_start=start, deterministic=True)
+            model.generate(
+                inputs,
+                pathway,
+                max_new_tokens=8,
+                orth_start=orth_start,
+                phon_start=phon_start,
+                deterministic=True,
+            )

@@ -32,10 +32,10 @@ torch 2.12.0, one thread, on this file's model and rows:
 ====================================  =======  ==============================
 check                                 honest   the control that must move
 ====================================  =======  ==============================
-every position moved by 17            3.7e-07  some of them moved: 2.4e-02
-eval against train, dropout off       3.7e-07  dropout left on: 2.2e-01
+every position moved by 17            3.5e-07  some of them moved: 7.4e-02
+eval against train, dropout off       3.5e-07  dropout left on: 2.2e-01
 a step at a time against one pass     1.5e-07  none in the test; see below
-a padded batch against a row alone    3.4e-07  none in the test; see below
+a padded batch against a row alone    3.6e-07  none in the test; see below
 ====================================  =======  ==============================
 
 ``NOISE`` is 1e-5, over twenty times the largest honest figure. The last two rows have no
@@ -45,11 +45,11 @@ model of ``d_model=64``: a decoder that places tokens differently in the loop mo
 third by 7.7e-01, and encoders that read their padding moved the fourth by 4.1e-01.
 
 **Generated ids are compared exactly, which is safe here by measurement.** Batching moves
-the encoding by 9.5e-07, and a choice within that of a tie could flip for a reason that
+the encoding by 7.2e-07, and a choice within that of a tie could flip for a reason that
 has nothing to do with padding. On this model, these rows and this cap the smallest
-orthographic argmax margin is 5.8e-04, and the smallest margin of a phonological choice,
-between two kinds or between two phonemes, is 1.4e-03, over all five pathways. That is
-about 600 times the perturbation. The seed was picked for that out of forty. A seed's
+orthographic argmax margin is 3.2e-04, and the smallest margin of a phonological choice,
+between two kinds or between two phonemes, is 3.7e-04, over all five pathways. That is
+about 440 times the perturbation. The seed was picked for that out of forty. A seed's
 margins hold for one orthographic vocabulary and one phoneme table, so sweep again when
 either changes. If a change to the rows or the model makes the id comparison fail by one
 token, suspect that margin first.
@@ -109,7 +109,7 @@ def vocab(shared_tokenizer):
 
 @pytest.fixture(scope="module")
 def model(vocab):
-    return Model(ModelConfig(vocab=vocab, d_model=32, nhead=2, seed=11)).eval()
+    return Model(ModelConfig(vocab=vocab, d_model=32, nhead=2, seed=21)).eval()
 
 
 @pytest.fixture(scope="module")
@@ -126,8 +126,13 @@ def batch(shared_tokenizer):
 
 
 @pytest.fixture(scope="module")
-def start(shared_tokenizer):
-    return shared_tokenizer.orth_start(LANGUAGES)
+def starts(shared_tokenizer):
+    """The start of each modality for the whole batch, as ``generate`` takes them by
+    keyword."""
+    return {
+        "orth_start": shared_tokenizer.orth_start(LANGUAGES),
+        "phon_start": shared_tokenizer.phon_start(LANGUAGES),
+    }
 
 
 def alone(shared_tokenizer, row: int) -> BridgeBatch:
@@ -157,8 +162,8 @@ def logits(model: Model, pathway: str, batch: BridgeBatch, train: bool = False) 
         model.eval()
 
 
-def generate(model: Model, pathway: str, inputs, start: torch.Tensor):
-    return model.generate(inputs, pathway, max_new_tokens=CAP, orth_start=start, deterministic=True)
+def generate(model: Model, pathway: str, inputs, starts: dict):
+    return model.generate(inputs, pathway, max_new_tokens=CAP, deterministic=True, **starts)
 
 
 @pytest.mark.parametrize("pathway", PATHWAYS)
@@ -270,7 +275,7 @@ def test_eval_and_train_agree_once_dropout_is_off(model, batch, pathway):
 
 
 @pytest.mark.parametrize("pathway", PATHWAYS)
-def test_generating_step_by_step_equals_decoding_the_result_at_once(model, batch, start, pathway):
+def test_generating_step_by_step_equals_decoding_the_result_at_once(model, batch, starts, pathway):
     """Oracle: invariant. Each distribution the loop sampled from, while the sequence was
     still growing, equals the one a single teacher-forced pass over the finished sequence
     gives at that position. So a token sits where training would have put it, at every
@@ -279,7 +284,7 @@ def test_generating_step_by_step_equals_decoding_the_result_at_once(model, batch
     The pass is given a padding mask and the loop is not, which are the two ways the
     decoder is called, and they must place tokens alike.
     """
-    result = generate(model, pathway, batch.input, start)
+    result = generate(model, pathway, batch.input, starts)
     memory = result.global_encoding
     compared = 0
     with torch.no_grad():
@@ -299,10 +304,10 @@ def test_generating_step_by_step_equals_decoding_the_result_at_once(model, batch
             tokens = result.phon_tokens
             at_once = model._decode_phon(memory, tokens, torch.zeros_like(tokens, dtype=torch.bool))
             for row, history in enumerate(result.phon_probs):
-                # Position k of the pass predicts the token the loop wrote at 1 + k.
-                for k, step in enumerate(history[1:]):
-                    assert float((step - at_once[row, :, k].exp()).abs().max()) < NOISE
-                    chosen = model.choose_phon_rows(at_once[row, :, k])
+                # Position 1 + k of the pass predicts the token the loop wrote at 2 + k.
+                for k, step in enumerate(history[2:]):
+                    assert float((step - at_once[row, :, 1 + k].exp()).abs().max()) < NOISE
+                    chosen = model.choose_phon_rows(at_once[row, :, 1 + k])
                     assert int(model.choose_phon_rows(step.log())) == int(chosen)
                     compared += 1
     assert compared >= len(ROWS), "control: nothing was generated, so nothing was compared"
@@ -323,25 +328,24 @@ def test_a_padded_batch_scores_each_row_as_the_row_alone(model, shared_tokenizer
 
 @pytest.mark.parametrize("pathway", PATHWAYS)
 def test_a_padded_batch_generates_each_row_as_the_row_alone(
-    model, shared_tokenizer, vocab, batch, start, pathway
+    model, shared_tokenizer, vocab, batch, starts, pathway
 ):
     """Oracle: invariant, on exact ids. Each row generates, up to and including its
     ``[EOS]``, the tokens it generates alone. See the module docstring for why an exact
     comparison is safe on this model."""
-    batched = generate(model, pathway, batch.input, start)
+    batched = generate(model, pathway, batch.input, starts)
     for row in range(len(ROWS)):
-        single = generate(model, pathway, alone(shared_tokenizer, row).input, start[row : row + 1])
-        for modality, eos, start_length in (
-            ("orth", vocab.orth_eos_id, 2),
-            ("phon", vocab.phon_eos_row, 1),
-        ):
+        its_starts = {name: start[row : row + 1] for name, start in starts.items()}
+        single = generate(model, pathway, alone(shared_tokenizer, row).input, its_starts)
+        for modality, eos in (("orth", vocab.orth_eos_id), ("phon", vocab.phon_eos_row)):
             if modality not in PATHWAY_IO[pathway][1]:
                 continue
             ours = getattr(single, f"{modality}_tokens")[0].tolist()
             theirs = getattr(batched, f"{modality}_tokens")[row].tolist()
             end = ours.index(eos) + 1 if eos in ours else len(ours)
             assert theirs[:end] == ours[:end], (pathway, modality, ROWS[row])
-            assert len(ours) > start_length
+            # More than the two tokens of the start, so something written was compared.
+            assert len(ours) > 2
 
 
 @pytest.fixture(scope="module")
@@ -397,9 +401,10 @@ def test_rows_past_sixty_tokens_train_evaluate_and_generate(
         pathway,
         max_new_tokens=60,
         orth_start=shared_tokenizer.orth_start(["EN"] * len(LONG)),
+        phon_start=shared_tokenizer.phon_start(["EN"] * len(LONG)),
         deterministic=True,
     )
     if "orth" in PATHWAY_IO[pathway][1]:
         assert written.orth_tokens.shape == (len(LONG), 62)
     if "phon" in PATHWAY_IO[pathway][1]:
-        assert written.phon_tokens.shape == (len(LONG), 61)
+        assert written.phon_tokens.shape == (len(LONG), 62)

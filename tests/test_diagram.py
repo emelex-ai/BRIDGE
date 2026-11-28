@@ -41,7 +41,7 @@ import pytest
 import torch
 
 from bridge.application.training.training_pipeline import TrainingPipeline
-from bridge.core.phonreps import SPECIAL_TOKENS, load_phoneme_table
+from bridge.core.phonreps import LANGUAGE_TOKENS, SPECIAL_TOKENS, load_phoneme_table
 from bridge.domain.datamodels import BridgeBatch, ModelConfig
 from bridge.domain.datamodels.pathways import PATHWAY_IO, PATHWAYS
 from bridge.domain.datamodels.vocab_spec import VocabSpec
@@ -282,7 +282,10 @@ def pronunciations(words: list[str]) -> list[str]:
     """Each word's phonemes as the live tokenizer encodes them, specials left out."""
     by_row = {row: phoneme for phoneme, row in load_phoneme_table().row_index.items()}
     rows = BridgeTokenizer().encode_input(words).phon.ids.tolist()
-    return [" ".join(p for r in row if (p := by_row[r]) not in SPECIAL_TOKENS) for row in rows]
+    return [
+        " ".join(p for r in row if (p := by_row[r]) not in (*SPECIAL_TOKENS, *LANGUAGE_TOKENS))
+        for row in rows
+    ]
 
 
 def small_model(d_embedding: int = 1) -> tuple[Model, BridgeTokenizer]:
@@ -300,6 +303,7 @@ def decoder_calls_causal() -> dict[str, bool]:
     model, tokenizer = small_model()
     batch = figure_batch(tokenizer)
     start = tokenizer.orth_start([None] * len(batch))
+    phon_start = tokenizer.phon_start([None] * len(batch))
     seen: dict[str, bool] = {}
 
     def record(name: str):
@@ -320,7 +324,12 @@ def decoder_calls_causal() -> dict[str, bool]:
             )
             TrainingPipeline.forward(stub, batch)
             model.generate(
-                batch.input, pathway, max_new_tokens=8, orth_start=start, deterministic=True
+                batch.input,
+                pathway,
+                max_new_tokens=8,
+                orth_start=start,
+                phon_start=phon_start,
+                deterministic=True,
             )
     return seen
 
@@ -747,14 +756,18 @@ HOW_A_LABEL_IS_CHOSEN = "a phoneme is chosen through its features, EOS as a kind
 @cache
 def cat_targets() -> tuple[list[str], list[str], list[list[int]]]:
     """The names of the phonetic features, the labels of the first target word, "cat",
-    which are its phonemes and then [EOS], and the phonetic features of each label, all
-    from the live feature table and tokenizer. A special token has no phonetic feature:
-    the decoder chooses it as a kind of token, not through the features."""
+    past the start, which are its phonemes and then [EOS], and the phonetic features of
+    each label, all from the live feature table and tokenizer. A special token has no
+    phonetic feature: the decoder chooses it as a kind of token, not through the features."""
     header = next(csv.reader(open(ROOT / "bridge" / "core" / "phonreps.csv")))[1:]
     names = [h.lstrip("#") for h in header]
     table = load_phoneme_table()
     by_row = {row: phoneme for phoneme, row in table.row_index.items()}
     labels = BridgeTokenizer().encode_target(TARGET_WORDS[:1]).phon.labels[0].tolist()
+    # The first label is the [BOS] the language token is scored against: part of the
+    # start, which the box does not draw, as the orthographic box draws no start either.
+    assert by_row[labels[0]] == "[BOS]"
+    labels = labels[1:]
     phonemes = [by_row[row] for row in labels]
     assert phonemes[-1] == "[EOS]" and not set(phonemes[:-1]) & set(SPECIAL_TOKENS)
     targets = table.multihot[labels, : table.base_dim].long().tolist()

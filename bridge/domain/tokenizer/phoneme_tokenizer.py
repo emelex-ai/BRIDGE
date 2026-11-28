@@ -6,7 +6,7 @@ import unicodedata
 
 import torch
 
-from bridge.core.phonreps import load_phoneme_table
+from bridge.core.phonreps import LANGUAGE_TOKENS, load_phoneme_table
 from bridge.domain.datamodels.encodings import Target, Tokens, pad_rows
 from bridge.domain.tokenizer.languages import (
     UNSPECIFIED,
@@ -142,9 +142,11 @@ class PhonemeTokenizer:
         """The phonemes of a row, each word looked up in its own language's lexicon.
 
         Words are joined by ``[SPC]``, and each contributes its first pronunciation
-        variant. ``None`` if a word is missing from its language's lexicon, whichever other
-        lexicons hold it: a word tagged with one language is never pronounced in another.
-        An unspecified language reads the English lexicon.
+        variant. A word whose language differs from the previous word's has that language's
+        token before its first phoneme, so after the ``[SPC]``. ``None`` if a word is missing
+        from its language's lexicon, whichever other lexicons hold it: a word tagged with
+        one language is never pronounced in another. An unspecified language reads the
+        English lexicon.
         """
         result: list = []
         for i, word in enumerate(split_words(phrase)):
@@ -155,13 +157,21 @@ class PhonemeTokenizer:
                 return None
             if i:
                 result.append("[SPC]")
+                if word_langs[i] != word_langs[i - 1]:
+                    result.append(f"[{word_langs[i]}]")
             result.extend(entry[lexicon][0])
         return result
 
     def encode_input(self, texts: list[str], languages: Languages = None) -> Tokens | None:
         """Encode rows as what the phonological encoder reads.
 
-        Each row is laid out as ``[BOS, ...phonemes, EOS, PAD, ...]`` in *row-space* ids:
+        Each row is laid out as ``[LANG, BOS, ...phonemes, EOS, PAD, ...]``, where ``LANG``
+        is the token of the first word's language, as orthography lays a row out::
+
+            the word is gato        EN EN EN ES
+            [EN] [BOS] DH AH0 [SPC] W ER1 D [SPC] IH1 Z [SPC] [ES] G AA0 T AO0 [EOS]
+
+        The ids are *row-space* ids:
         indices into :class:`~bridge.core.phonreps.PhonemeTable`, i.e. "which phoneme", not
         "which feature". The model recovers the features by gathering from the same table;
         see the ``PhonemeTable`` docstring for the two id spaces.
@@ -182,8 +192,9 @@ class PhonemeTokenizer:
     def encode_target(self, texts: list[str], languages: Languages = None) -> Target | None:
         """Encode rows as what the phonological decoder is fed and scored against.
 
-        The ids are ``[BOS, ...phonemes, PAD, ...]`` in row space. The labels are the same
-        row one position on, ``[...phonemes, EOS, PAD, ...]``, also in row space. A padded
+        The ids are ``[LANG, BOS, ...phonemes, PAD, ...]`` in row space. The labels are the
+        same row one position on, ``[BOS, ...phonemes, EOS, PAD, ...]``, also in row space,
+        so a language token inside a row is a label the decoder learns to emit. A padded
         position holds the ``[PAD]`` row, which is the loss ``ignore_index``.
 
         ``texts``, ``languages`` and the ``None`` return are as for :meth:`encode_input`.
@@ -197,8 +208,8 @@ class PhonemeTokenizer:
         return Target(ids, pad_mask, labels)
 
     def _rows(self, texts: list[str], languages: Languages) -> list[list[int]] | None:
-        """Each row as ``[BOS, ...phoneme row ids]``, unpadded, or ``None`` if a word has no
-        pronunciation in its language.
+        """Each row as ``[LANG, BOS, ...phoneme row ids]``, unpadded, or ``None`` if a word
+        has no pronunciation in its language.
 
         Every row's languages are resolved before any word is looked up, so an argument
         error raises whatever the lexicon holds.
@@ -209,20 +220,26 @@ class PhonemeTokenizer:
             phonemes = self._get_phrase_phonemes(text, word_langs)
             if phonemes is None:
                 return None
-            rows.append([table.row_index["[BOS]"], *(table.row_of(p) for p in phonemes)])
+            rows.append(
+                [
+                    table.row_index[f"[{word_langs[0]}]"],
+                    table.row_index["[BOS]"],
+                    *(table.row_of(p) for p in phonemes),
+                ]
+            )
         return rows
 
     def _padded(self, rows: list[list[int]]) -> tuple[torch.Tensor, torch.Tensor]:
         return pad_rows(rows, self.phoneme_table.row_index["[PAD]"], self.device)
 
     def decode(self, rows: list[list[int]]) -> list[list[str]]:
-        """The name of each token of each row, without ``[BOS]``, ``[EOS]`` and ``[PAD]``.
+        """The name of each phoneme of each row, with ``"[SPC]"`` for a gap between words.
+        ``[BOS]``, ``[EOS]``, ``[PAD]`` and the language tokens are left out.
 
         The input is row ids: what :meth:`encode_input` emits and what
-        ``GenerationOutput.phon_tokens`` holds. A gap between words comes back as
-        ``"[SPC]"``.
+        ``GenerationOutput.phon_tokens`` holds.
         """
-        structural = ("[BOS]", "[EOS]", "[PAD]")
+        structural = ("[BOS]", "[EOS]", "[PAD]", *LANGUAGE_TOKENS)
         return [
             [name for name in (self._name_of_row[row] for row in ids) if name not in structural]
             for ids in rows
