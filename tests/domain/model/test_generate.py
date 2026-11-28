@@ -34,7 +34,7 @@ CAP = 6
 
 # Which GenerationOutput fields each pathway is responsible for filling in.
 ORTH_FIELDS = ("orth_tokens", "orth_probs")
-PHON_FIELDS = ("phon_tokens", "phon_probs", "phon_vecs")
+PHON_FIELDS = ("phon_tokens", "phon_probs")
 PRODUCES = {
     "o2p": PHON_FIELDS,
     "p2o": ORTH_FIELDS,

@@ -81,16 +81,20 @@ def test_device_is_derived_and_cannot_be_set_out_of_sync():
 def test_parameters_are_counted_so_a_new_submodule_cannot_be_missed():
     """The placement assertions above are only meaningful over everything the model owns.
 
-    167 parameters and 1 buffer at this configuration. The count is pinned so that a
+    169 parameters and 3 buffers at this configuration. The count is pinned so that a
     submodule added later, which is the way this defect returns, shows up here as a
     changed number rather than slipping past a set comparison that never saw it.
     """
     device_manager.set_device("cpu")
     model = build()
 
-    assert sum(1 for _ in model.parameters()) == 167
-    assert sum(1 for _ in model.buffers()) == 1
-    assert [name for name, _ in model.named_buffers()] == ["phon_feature_matrix"]
+    assert sum(1 for _ in model.parameters()) == 169
+    assert sum(1 for _ in model.buffers()) == 3
+    assert [name for name, _ in model.named_buffers()] == [
+        "phon_feature_matrix",
+        "phonetic_features",
+        "phon_output_slot",
+    ]
 
 
 @needs_cuda

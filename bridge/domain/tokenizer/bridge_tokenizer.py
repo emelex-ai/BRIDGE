@@ -43,12 +43,11 @@ class BridgeTokenizer:
         self.char_tokenizer = CharacterTokenizer()
         self.phoneme_tokenizer = PhonemeTokenizer(custom_cmudict_path=custom_cmudict_path)
         self.phon_table_fingerprint = self.phoneme_tokenizer.phoneme_table.fingerprint
-        # The four phon ids are in feature space, unlike the row ids the encoders emit.
-        # See VocabSpec.phon_pad_id.
-        self.phon_bos_id = self.phoneme_tokenizer.special_token_dims["[BOS]"]
-        self.phon_pad_id = self.phoneme_tokenizer.special_token_dims["[PAD]"]
-        self.phon_spc_id = self.phoneme_tokenizer.special_token_dims["[SPC]"]
-        self.phon_eos_id = self.phoneme_tokenizer.special_token_dims["[EOS]"]
+        phon_rows = self.phoneme_tokenizer.phoneme_table.row_index
+        self.phon_bos_row = phon_rows["[BOS]"]
+        self.phon_pad_row = phon_rows["[PAD]"]
+        self.phon_spc_row = phon_rows["[SPC]"]
+        self.phon_eos_row = phon_rows["[EOS]"]
         self.orth_bos_id = self.char_tokenizer.char_2_idx["[BOS]"]
         self.orth_pad_id = self.char_tokenizer.char_2_idx["[PAD]"]
         self.orth_spc_id = self.char_tokenizer.char_2_idx[" "]
@@ -127,18 +126,18 @@ class BridgeTokenizer:
 
         Args:
             ortho_indices: Rows of character ids.
-            phono_indices: Rows of phoneme *feature* indices, as held by
-                ``GenerationOutput.phon_tokens``. Not the row ids ``encode_input`` returns.
+            phono_indices: Rows of phoneme row ids, as ``encode_input`` returns and
+                ``GenerationOutput.phon_tokens`` holds.
 
         Returns:
             A dict holding ``"orthographic"``, a list of strings, and ``"phonological"``,
-            a dense multi-hot tensor, each only if its argument was given. ``None`` when
-            neither was.
+            a list of phoneme names for each row, each only if its argument was given.
+            ``None`` when neither was.
         """
         if ortho_indices is None and phono_indices is None:
             return None
 
-        encodings: dict[str, list[str] | torch.Tensor] = {}
+        encodings: dict[str, list[str] | list[list[str]]] = {}
         if ortho_indices is not None:
             encodings["orthographic"] = self.char_tokenizer.decode(ortho_indices)
         if phono_indices is not None:
@@ -160,12 +159,3 @@ class BridgeTokenizer:
             "orthographic": self.char_tokenizer.get_vocabulary_size(),
             "phonological": self.phoneme_tokenizer.get_vocabulary_size(),
         }
-
-    def phoneme_vectors_to_word(self, phoneme_vectors, distance_fn=None):
-        """The phoneme name of each vector, not a spelled word. See
-        :meth:`PhonemeTokenizer.phoneme_vectors_to_word`."""
-        return self.phoneme_tokenizer.phoneme_vectors_to_word(phoneme_vectors, distance_fn)
-
-    def phoneme_vector_to_phoneme(self, phoneme_vector, distance_fn=None, top_k=1):
-        """See :meth:`PhonemeTokenizer.phoneme_vector_to_phoneme`."""
-        return self.phoneme_tokenizer.phoneme_vector_to_phoneme(phoneme_vector, distance_fn, top_k)

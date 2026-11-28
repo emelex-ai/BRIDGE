@@ -27,7 +27,12 @@ class VocabSpec(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     orth_vocab_size: int = Field(description="Orthographic vocabulary size.")
-    phon_vocab_size: int = Field(description="Phonological vocabulary size.")
+    phon_vocab_size: int = Field(
+        description=(
+            "Phonological vocabulary size: the feature columns of the phoneme table, which "
+            "are the rows of the phonological embedding. Not the count of phonemes."
+        )
+    )
     orth_pad_id: int = Field(description="Orthographic [PAD] token index.")
     orth_bos_id: int = Field(description="Orthographic [BOS] token index.")
     orth_eos_id: int = Field(description="Orthographic [EOS] token index.")
@@ -38,24 +43,9 @@ class VocabSpec(BaseModel):
             "figures leave out. Empty for a vocabulary with no language tokens."
         ),
     )
-    phon_pad_id: int = Field(
-        description=(
-            "Phonological [PAD] id, in *feature* space: a column of the phoneme feature "
-            "table, not one of its rows. Row ids are what the tokenizer emits."
-        )
-    )
-    phon_bos_id: int = Field(
-        description=(
-            "Phonological [BOS] id, in *feature* space: a column of the phoneme feature "
-            "table, not one of its rows. Row ids are what the tokenizer emits."
-        )
-    )
-    phon_eos_id: int = Field(
-        description=(
-            "Phonological [EOS] id, in *feature* space: a column of the phoneme feature "
-            "table, not one of its rows. Row ids are what the tokenizer emits."
-        )
-    )
+    phon_pad_row: int = Field(description="Phonological [PAD] id: a row of the phoneme table.")
+    phon_bos_row: int = Field(description="Phonological [BOS] id: a row of the phoneme table.")
+    phon_eos_row: int = Field(description="Phonological [EOS] id: a row of the phoneme table.")
     phon_table_fingerprint: str | None = Field(
         default=None,
         description=(
@@ -75,8 +65,8 @@ class VocabSpec(BaseModel):
             orth_bos_id=tokenizer.orth_bos_id,
             orth_eos_id=tokenizer.orth_eos_id,
             orth_language_ids=tokenizer.orth_language_ids,
-            phon_pad_id=tokenizer.phon_pad_id,
-            phon_bos_id=tokenizer.phon_bos_id,
-            phon_eos_id=tokenizer.phon_eos_id,
+            phon_pad_row=tokenizer.phon_pad_row,
+            phon_bos_row=tokenizer.phon_bos_row,
+            phon_eos_row=tokenizer.phon_eos_row,
             phon_table_fingerprint=tokenizer.phon_table_fingerprint,
         )

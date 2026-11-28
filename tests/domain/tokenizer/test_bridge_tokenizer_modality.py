@@ -157,64 +157,44 @@ def test_special_ids_are_read_from_the_child_tokenizers(tok):
     assert tok.orth_eos_id == tok.char_tokenizer.char_2_idx["[EOS]"]
     assert tok.orth_pad_id == tok.char_tokenizer.char_2_idx["[PAD]"]
     assert tok.orth_spc_id == tok.char_tokenizer.char_2_idx[" "]
-    assert tok.phon_bos_id == tok.phoneme_tokenizer.special_token_dims["[BOS]"]
-    assert tok.phon_eos_id == tok.phoneme_tokenizer.special_token_dims["[EOS]"]
-    assert tok.phon_pad_id == tok.phoneme_tokenizer.special_token_dims["[PAD]"]
-    assert tok.phon_spc_id == tok.phoneme_tokenizer.special_token_dims["[SPC]"]
-
-
-def test_every_special_token_dim_maps_back_to_its_token(tok):
-    pt = tok.phoneme_tokenizer
-    for token, dim in pt.special_token_dims.items():
-        assert pt.phoneme_vectors_to_word([torch.tensor(float(dim))]) == [token]
-
-
-def test_unrecognised_dim_maps_to_unk(tok):
-    pt = tok.phoneme_tokenizer
-    assert pt.phoneme_vectors_to_word([torch.tensor(float(pt.vocabulary_size + 50))]) == ["[UNK]"]
-
-
-def test_non_integral_dim_maps_to_unk(tok):
-    """The lookup is a float-keyed dict; a fractional value must miss, exactly as a
-    linear ``==`` scan would."""
-    pt = tok.phoneme_tokenizer
-    assert pt.phoneme_vectors_to_word([torch.tensor(pt.base_dim + 0.5)]) == ["[UNK]"]
+    rows = tok.phoneme_tokenizer.phoneme_table.row_index
+    assert tok.phon_bos_row == rows["[BOS]"]
+    assert tok.phon_eos_row == rows["[EOS]"]
+    assert tok.phon_pad_row == rows["[PAD]"]
+    assert tok.phon_spc_row == rows["[SPC]"]
 
 
 def test_phonological_labels_are_the_fed_phonemes_one_position_on(tok):
     """Oracle: the phoneme table. The decoder is fed ``[BOS], K, AE1, T`` and scored
-    against the features of ``K, AE1, T, [EOS]``, without the ``[PAD]`` column."""
+    against ``K, AE1, T, [EOS]``, each a row id."""
     table = tok.phoneme_tokenizer.phoneme_table
     target = tok.encode_target([WORD], ["EN"]).phon
     fed = [table.row_index["[BOS]"], *(table.row_of(p) for p in ("K", "AE1", "T"))]
-    scored = [*fed[1:], table.row_index["[EOS]"]]
 
     assert target.ids.tolist() == [fed]
-    assert torch.equal(target.labels[0], table.multihot[scored][:, :-1].long())
+    assert target.labels.tolist() == [[*fed[1:], table.row_index["[EOS]"]]]
 
 
 def test_padded_label_positions_carry_the_loss_ignore_index(tok):
-    """Oracle: the rule. A padded position is ``phon_pad_id`` in every feature, so the
-    loss skips it; it is never "every feature off", which would be scored."""
+    """Oracle: the rule. A padded position holds the ``[PAD]`` row, so the loss skips it."""
     target = tok.encode_target(["a", "elephant"], ["EN", "EN"]).phon
     assert bool(target.pad_mask[0].any()), "the short row must be padded"
-    assert bool((target.labels[0][target.pad_mask[0]] == tok.phon_pad_id).all())
-    assert bool((target.labels[1] != tok.phon_pad_id).all())
-    assert target.labels.shape[-1] == tok.phoneme_tokenizer.get_vocabulary_size() - 1
+    # A label is the token after the one fed, so the last position fed holds [EOS] as its
+    # label, and everything after it is padding.
+    last = int((~target.pad_mask[0]).sum()) - 1
+    assert target.labels[0, last] == tok.phon_eos_row
+    assert bool((target.labels[0, last + 1 :] == tok.phon_pad_row).all())
+    assert bool((target.labels[1] != tok.phon_pad_row).all())
 
 
-def test_labels_do_not_alias_the_shared_target_table():
-    """A target owns its labels.
-
-    They are gathered from one table the tokenizer keeps for its lifetime. A view into
-    it would let a single write rewrite a phoneme's label for every later target, and one
-    tokenizer is shared between a run's datasets.
-    """
-    tokenizer = BridgeTokenizer()
-    phoneme_tokenizer = tokenizer.phoneme_tokenizer
-    before = phoneme_tokenizer._target_table.clone()
-
-    target = tokenizer.encode_target(["a", "elephant"], ["EN", "EN"])
-    assert target is not None
-    target.phon.labels[:] = 999
-    assert torch.equal(phoneme_tokenizer._target_table, before)
+def test_decode_names_each_token_and_leaves_out_the_frame(tok):
+    """Oracle: the names written out by hand. ``[BOS]``, ``[EOS]`` and ``[PAD]`` frame a
+    row and are not part of what it says; a gap between words is."""
+    ids = tok.encode_input(["a cat", "at"], ["EN", "EN"]).phon.ids
+    assert tok.phoneme_tokenizer.decode(ids.tolist()) == [
+        ["AH0", "[SPC]", "K", "AE1", "T"],
+        ["AE1", "T"],
+    ]
+    assert tok.decode(phono_indices=ids.tolist()) == {
+        "phonological": [["AH0", "[SPC]", "K", "AE1", "T"], ["AE1", "T"]]
+    }

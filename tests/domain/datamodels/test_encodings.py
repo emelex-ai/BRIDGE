@@ -16,8 +16,6 @@ import torch
 
 from bridge.domain.datamodels import BridgeBatch, BridgeInput, BridgeTarget, Target, Tokens
 
-FEATURES = 5
-
 
 def tokens(batch=2, length=3, **over) -> Tokens:
     kwargs = {
@@ -40,7 +38,7 @@ def phon_target(batch=2, length=3, **over) -> Target:
     kwargs = {
         "ids": torch.zeros((batch, length), dtype=torch.long),
         "pad_mask": torch.zeros((batch, length), dtype=torch.bool),
-        "labels": torch.zeros((batch, length, FEATURES), dtype=torch.long),
+        "labels": torch.zeros((batch, length), dtype=torch.long),
     }
     return Target(**{**kwargs, **over})
 
@@ -144,8 +142,13 @@ TARGET_INVALID = [
     ),
     (
         "labels_one_position_long",
-        {"labels": torch.zeros((2, 5, FEATURES), dtype=torch.long)},
-        "Target labels are (2, 5, 5), which is not one label per decoder position",
+        {"labels": torch.zeros((2, 5), dtype=torch.long)},
+        "Target labels are (2, 5), which is not one label per decoder position",
+    ),
+    (
+        "labels_with_a_feature_axis",
+        {"labels": torch.zeros((2, 4, 35), dtype=torch.long)},
+        "Target labels are (2, 4, 35), which is not one label per decoder position",
     ),
 ]
 
@@ -179,13 +182,11 @@ def test_a_batch_has_one_target_per_input():
         )
 
 
-def test_swapped_target_modalities_are_rejected():
-    """Orthographic labels are ``(batch, seq)`` and phonological ones carry a feature
-    axis, which is the one thing that tells the two targets apart."""
-    with pytest.raises(ValueError, match="BridgeTarget.orth labels must be 2-dimensional"):
-        BridgeTarget(orth=phon_target(), phon=orth_target())
-    with pytest.raises(ValueError, match="BridgeTarget.phon labels must be 3-dimensional"):
-        BridgeTarget(orth=orth_target(), phon=orth_target())
+def test_a_modality_of_a_target_is_passed_by_name():
+    """Oracle: the rule. Both modalities are a ``Target`` of one shape, so a positional
+    one would land in ``orth`` whatever it held, and nothing else could tell."""
+    with pytest.raises(TypeError, match="positional"):
+        BridgeTarget(orth_target(), phon_target())
 
 
 @pytest.mark.parametrize("carried", ["orth", "phon"])

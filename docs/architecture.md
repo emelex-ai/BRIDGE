@@ -79,7 +79,7 @@ target.orth.pad_mask  (batch, seq) bool       the orthography decoder
 target.orth.labels    (batch, seq) int64      the loss and the metrics
 target.phon.ids       (batch, seq) int64      the phonology decoder
 target.phon.pad_mask  (batch, seq) bool       the phonology decoder
-target.phon.labels    (batch, seq, 35) int64  the loss and the metrics
+target.phon.labels    (batch, seq) int64      the loss and the metrics
 ```
 
 A pathway reads the input tensors of each modality it reads and the target tensors of each
@@ -89,9 +89,8 @@ every pathway: it rolls one tensor along the batch, and the loss must move exact
 the pathway reads that tensor.
 
 **Both modalities have the same shape.** Orthography and phonology are both
-`(batch, sequence)` integer ids with a matching boolean pad mask. The labels are the one
-asymmetry, and it is real. An orthographic label is a character id. A phonological label
-is a vector of 35 classes, one for each feature column but `[PAD]`.
+`(batch, sequence)` integer ids with a matching boolean pad mask, and so are their labels.
+An orthographic label is a character id. A phonological label is a phoneme row id.
 
 **Labels sit one position on from the ids.** `labels[:, i]` is what the decoder must emit
 after reading `ids[:, :i + 1]`.
@@ -113,8 +112,8 @@ own. See `docs/decisions/0004` and `docs/decisions/0016`.
 - `Target`: the same, and `labels` are int64 and hold one row per decoder position.
 - `BridgeInput`: it carries at least one modality, each a `Tokens` passed by name,
   agreeing on batch size and device.
-- `BridgeTarget`: it carries both modalities, each a `Target`, agreeing on batch size and
-  device.
+- `BridgeTarget`: it carries both modalities, each a `Target` passed by name, agreeing on
+  batch size and device.
 - `BridgeBatch`: `input` is a `BridgeInput` and `target` is a `BridgeTarget`, agreeing on
   batch size and device.
 
@@ -273,14 +272,16 @@ names a position in `dataset.examples`. They differ after a shuffle, and after a
 Both are `torch.long`. Only naming separates them, and confusing them yields silently wrong
 output rather than an error.
 
-- **Row space**, 0 to 97, indexes rows of the phoneme table: *which phoneme*. This is what
-  the phonological `ids` hold, in `BridgeInput.phon` and in `BridgeTarget.phon`, and what
-  `Model.embed_phon_tokens` consumes.
-- **Feature space**, 0 to 35, indexes phonetic feature columns: *which feature*. This is what
-  `GenerationOutput.phon_tokens`, `PhonemeTokenizer.decode`, `VocabSpec.phon_pad_id` and the
-  phonological `labels` use.
+- **Row space**, 0 to 97, indexes rows of the phoneme table: *which phoneme*. Every
+  phonological id outside the table is one: the `ids` and `labels` of `BridgeInput.phon`
+  and `BridgeTarget.phon`, `GenerationOutput.phon_tokens`, the three `VocabSpec.phon_*_row`
+  ids, and what `Model.embed_phon_tokens` and `PhonemeTokenizer.decode` take.
+- **Feature space**, 0 to 35, indexes phonetic feature columns: *which feature*. It is the
+  columns of the table and the rows of the model's `phonology_embedding`, and nothing a
+  caller is handed.
 
-Convert with `PhonemeTable.features_of(row)` and `PhonemeTable.row_of(phoneme)`.
+`PhonemeTable.features_of(row)` gives a row's features, and `PhonemeTable.row_of(phoneme)`
+a phoneme's row.
 
 ## The phoneme table
 
@@ -322,9 +323,8 @@ already `ZH`. `_RR_` carries `tap` beside `rhotic` because a trill is a run of t
 that keeps it two features from `L` and two from `DX`, the tap of "pero". The other sounds
 of Spanish use rows English already had: that tap, and the [ð] of "nada", which is `DH`.
 
-**Rows are coded to stay apart.** A decoded position is scored as the row nearest to it.
-A row one feature from another is therefore one wrong feature from being read as the
-other phoneme. Phoneticians disagree about how several of these sounds should be written
+**Rows are coded to stay apart.** The decoder chooses a phoneme through its features, so
+two rows one feature apart are told apart by one feature's score alone. Phoneticians disagree about how several of these sounds should be written
 as features. Where they do, the table takes the coding that leaves the rows farther
 apart. The rows below were set that way or corrected, and `docs/decisions/0018` gives the
 reason for each.
@@ -359,6 +359,57 @@ them.
 
 `PhonemeTable.fingerprint` is a digest of the table, recorded into `VocabSpec` and checked when
 a checkpoint loads, so a `phonreps.csv` edit that silently relabels every id is detectable.
+
+## The phonological decoder chooses a kind, then a phoneme
+
+Two small readers sit on the phonological decoder's state, the vector `h` it writes at
+each position. The first says what kind of token comes next. The second says which
+phoneme, and it decides through the 31 phonetic features.
+
+Think of a typist. They decide "letter or punctuation" first, and only then which letter.
+
+```
+k = V h + c          one score for each kind                   linear_phonology_kind
+q = softmax(k)       P(kind)
+
+s = W h + b          31 feature scores                         linear_phonology_features
+z = M s              93 phoneme scores, M fixed
+p = softmax(z)       P(which phoneme, given the kind is phoneme)
+
+P(phoneme r) = q[phoneme] * p[r]
+P(special j) = q[j]
+```
+
+`M` is `PhonemeTable.phonetic_features`, the `(93, 31)` table of zeros and ones. It is not
+learned. A phoneme's score is the sum of the scores of the features it has: `B` is labial
+plus stop plus voice. So raising one feature's score raises every phoneme that has it. The
+input side works the same way, where a phoneme's embedding is the mean of its features'
+embeddings.
+
+| point | rule |
+|---|---|
+| The kinds | "A phoneme", and each special token a label can hold: `[EOS]`, `[UNK]` and `[SPC]`, which are `PREDICTED_SPECIAL_TOKENS` |
+| What the model returns | The log-probability of every row of the table, `(batch, 98, seq)`. `[BOS]` and `[PAD]` are never labels, so their probability is zero |
+| The loss | The negative log-probability of the label's row, averaged over the scored positions. A position labelled `[PAD]` is not scored |
+| A special token's position | It trains the kind reader alone. The feature scores get exactly zero gradient from it |
+| The choice | The most probable kind, and if that is a phoneme, the most probable phoneme. `Model.choose_phon_rows` makes it, for the metrics and for generation |
+
+Both readers run at every position. A form has two boxes, "what kind?" and "which sound?",
+and both are filled in. The second is read only when the first says "phoneme".
+
+The phoneme reader is 31 separate yes or no questions, one for each feature, asked on the
+condition that the answer is a real phoneme. It can write no vector that is not a row.
+What it cannot do is hold "K or S" without giving some probability to `T` and `X`, which
+are the place of one with the manner of the other. See `docs/specs/phonology-kind-and-phoneme-readers.md`.
+
+Four metrics score the chosen rows against the labels.
+
+| metric | meaning |
+|---|---|
+| `phon_kind_accuracy` | the share of scored positions whose kind is right |
+| `phon_phoneme_wise_accuracy` | the share of scored positions whose row is right |
+| `phon_word_accuracy` | the share of batch rows with every scored position right |
+| `phon_feature_accuracy` | over positions whose label is a phoneme, the share of the 31 features the chosen row has right. Beside the row above, it says whether errors land near or far |
 
 ## Position and length
 
@@ -433,6 +484,9 @@ tests/domain/model/test_rotary_layers.py
 tests/domain/model/test_any_length.py position, padding and generation on the whole model
 tests/domain/model/test_max_new_tokens.py
                                       the cap on what generation writes
+tests/domain/model/test_phonology_readers.py
+                                      the kind reader and the phoneme reader against
+                                      analytic oracles
 tests/domain/tokenizer/test_lexicon_coverage.py
                                       no word of a shipped lexicon encodes to [UNK]
 tests/domain/tokenizer/test_lexicon_spellings.py
@@ -471,12 +525,14 @@ a file row: input string, target string, one language code per word of each
   -> Model.embed_o                    -> global memory (batch, d_embedding, d_model)
        orthography_encoder              token embeddings in; self-attention rotated by position
        transformer_mixer                the global rows and the encoding in; no position
-  -> Model._decode_phon               -> logits["phon"] (batch, 2, seq, 35)
+  -> Model._decode_phon               -> logits["phon"] (batch, 98, seq), the log-probability
+                                         of every table row
        phonology_decoder                causal self-attention rotated by position;
                                         cross-attention to the global memory, no position
+       the kind and phoneme readers     one distribution over the rows of the table
   -> TrainingPipeline.compute_loss(logits, batch.target)
-                                      -> cross_entropy against batch.target.phon.labels,
-                                         ignore_index=phon_pad_id
+                                      -> nll_loss against batch.target.phon.labels,
+                                         ignore_index=phon_pad_row
 ```
 
 `TrainingPipeline.forward` picks the tensors by a query against `PATHWAY_IO`: the ids and
@@ -497,11 +553,16 @@ phonology_embedding.weight` gives every phoneme's embedding in one small matmul,
 Generation is
 `Model.generate(inputs, pathway, *, max_new_tokens, orth_start=None, deterministic=False)`.
 It reads a `BridgeInput` and nothing else: there is no target, and nothing about the
-output is taken from the input in silence. It replaces the decoder call with
-`orthography_decoder_loop` or `phonology_decoder_loop`. Each writes one position per step
-and decodes the whole prefix to do it, so a token keeps the position it will have in the
-finished sequence. They return ragged per-item lists because sequences finish at
-different lengths.
+output is taken from the input in silence. It replaces the decoder call with one loop,
+which both modalities run. The loop writes one token per step and decodes the whole
+prefix to do it, so a token keeps the position it will have in the finished sequence. A
+written token is fed back through the embedding training uses.
+
+Both modalities come back in one form. `orth_tokens` and `phon_tokens` are
+`(batch, sequence)` ids, character ids and phoneme row ids. `orth_probs` and `phon_probs`
+hold one distribution per position, over the characters and over the rows of the table,
+as ragged per-item lists because sequences finish at different lengths. All four include
+the start.
 
 `max_new_tokens` is the most tokens to write after the start of each sequence. It is
 keyword-only and required, with no default: the model holds no length to fall back on.
@@ -519,9 +580,9 @@ counted.
 | Sizing, phonology | One token for each phoneme, one for each gap between words, and one for `[EOS]` |
 | Cost | The batch is dense, so one row that never ends runs every row to the cap |
 
-A phonological row counts as finished when the `[EOS]` feature is on at one of its
-positions, alone or beside other features. A cut row can decode to the same string as a
-finished shorter one, so test the ids, not the text. See `docs/decisions/0017`.
+A row is finished when it holds its modality's `[EOS]` id, in either modality. A cut row
+can decode to the same string as a finished shorter one, so test the ids, not the text.
+See `docs/decisions/0017`.
 
 A pathway that writes orthography requires `orth_start`, the `(batch, 2)` `[LANG, BOS]`
 rows built by `BridgeTokenizer.orth_start(["ES", ...])`, one code per row. Omitting it
@@ -562,11 +623,13 @@ those weights were trained to read position from the tables, and would mean noth
 here. A checkpoint whose `d_embedding` or `d_model` differs from the model's is refused
 by its shapes. See `docs/decisions/0017`.
 
-So is a checkpoint saved with another orthographic vocabulary. One saved at commit
-`3d28ee9`, the last with 109 entries, holds 109 rows in `orthography_embedding.weight`,
-`linear_orthography_decoder.weight` and `linear_orthography_decoder.bias`, where the
-model has 125. The load raises naming 3 of 167 tensors, and no tensor, optimizer entry or
-`start_epoch` changes. No migration is provided. Measured 2026-11-27 on CPU.
+So is a checkpoint saved with another orthographic vocabulary, by the shape of its three
+orthographic tensors, and one saved before the two readers, by name: it holds
+`linear_phonology_decoder` where the model has `linear_phonology_kind` and
+`linear_phonology_features`. A checkpoint saved at `109b0a0`, with 125 orthographic entries and the
+earlier output layer, is refused naming 2 of its 167 tensors and 4 of the model's 169,
+and no tensor, optimizer entry or `start_epoch` changes. Measured 2026-11-27 on CPU. No
+migration is provided.
 
 ## Dependencies
 
@@ -577,20 +640,8 @@ experiment-tracking client. See `docs/decisions/0010`.
 
 ## Known defects
 
-Tracked as GitHub issues rather than restated here:
-
-- **#233** `Model.generate` fails opaquely on one remaining input shape, the second of the
-  three the issue lists. A half-precision model cannot generate on the three pathways
-  that write orthography. `GenerationOutput` rejects it with
-  `orth_probs probabilities must sum to 1`, because the check's `atol=1e-5` is a float32
-  tolerance applied to a float16 sum. It generates on `o2p` and `p2p`. The other two
-  shapes are refused at the boundary by name. A zero-row batch raises
-  `orth_enc_input has no rows; there is nothing to generate`, or the same for
-  `phon_enc_input` (`docs/decisions/0011`). An input that lacks a modality its pathway
-  reads, such as phonemes alone on `o2p`, raises
-  `pathway 'o2p' reads orth, which this input does not carry` (`docs/decisions/0016`).
-  Measured 2026-11-24 on CPU, on the model with rotary position; record 0017 names the
-  script
+None is listed. A defect is tracked as a GitHub issue, and one of the severity this section
+is for is named here by its number.
 
 ## Decision index
 
@@ -600,7 +651,7 @@ Tracked as GitHub issues rather than restated here:
 | [0002](decisions/0002-phoneme-row-ids-replace-ragged-feature-lists.md) | Phonology uses `(batch, seq)` row ids, matching orthography, instead of ragged feature lists |
 | [0003](decisions/0003-equivalence-by-differential-against-a-noise-floor.md) | Behavioural equivalence is proven by differential against a pristine baseline, judged against a measured noise floor |
 | [0004](decisions/0004-orthographic-teacher-forcing-alignment.md) | The orthographic loss and metrics score each decoder position against the next token, so `[BOS]` predicts the first character |
-| [0005](decisions/0005-phonological-metrics-take-the-pad-id.md) | Phonological metrics take `phon_pad_id` as a required argument; every metric reported before this is void |
+| [0005](decisions/0005-phonological-metrics-take-the-pad-id.md) | Phonological metrics take `phon_pad_id` as a required argument; every metric reported before this is void. 0019 replaces those metrics, and the padding row is read from the table |
 | [0006](decisions/0006-the-caller-owns-the-training-loop.md) | The caller owns the training loop and decides when to checkpoint; the library owns the step |
 | [0007](decisions/0007-model-device-is-derived-not-stored.md) | `Model.device` is derived from a parameter, so `.to()` is authoritative and the model cannot misreport where it is |
 | [0008](decisions/0008-generation-seeds-the-training-prefix.md) | Orthographic generation is seeded with `[LANG, BOS]`, the prefix training uses, keeping the language token usable |

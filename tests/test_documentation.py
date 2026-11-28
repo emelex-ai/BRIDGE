@@ -188,11 +188,12 @@ def test_the_documented_pairs_one_feature_apart_are_the_tables(architecture):
     assert f"{len(live)} pairs of rows still differ in one feature" in flat(architecture)
 
 
-def test_documented_target_width_matches_the_vocabulary(architecture):
-    """Loss targets are one column narrower than the vocabulary: [PAD] is never predicted."""
-    width = VOCAB_SIZES["phonological"] - 1
-    assert f"(batch, seq, {width})" in flat(architecture), (
-        f"documented target width no longer matches the phonological vocabulary ({width})"
+def test_the_documented_phonological_output_is_one_score_per_table_row(architecture):
+    """The model returns the log-probability of every row of the phoneme table, and the
+    map writes that width out twice: in the flow and in the section on the two readers."""
+    shape = f"(batch, {TABLE.num_rows}, seq)"
+    assert flat(architecture).count(shape) == 2, (
+        f"the map no longer gives the phonological output as {shape} in both places"
     )
 
 

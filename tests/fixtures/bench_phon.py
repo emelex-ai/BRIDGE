@@ -1,7 +1,6 @@
 """Phonological hot-path benchmarks (issue #221).
 
-Measures four things through the *public* API, so the same script runs unchanged on a
-commit from before that issue's refactor and on one after it:
+Measures four things through the *public* API:
 
     embed_phon_tokens   against `reference_embed`, the double loop it replaces
     encode              one batch through BridgeTokenizer, as an input and as a target
@@ -117,8 +116,8 @@ def measure(dataset, tokenizer, model, optimizer, vocab, size: int) -> dict[str,
             phon_dec_input=batch.target.phon.ids,
             phon_dec_pad_mask=batch.target.phon.pad_mask,
         )
-        loss = torch.nn.CrossEntropyLoss(ignore_index=vocab.phon_pad_id)(
-            logits["phon"], batch.target.phon.labels
+        loss = torch.nn.functional.nll_loss(
+            logits["phon"], batch.target.phon.labels, ignore_index=vocab.phon_pad_row
         )
         loss.backward()
         optimizer.step()

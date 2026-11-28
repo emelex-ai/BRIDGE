@@ -24,32 +24,35 @@ The last claim is the plain one: rows past sixty tokens train, evaluate and gene
 every pathway.
 
 Floats are compared by ``deviation``, the largest difference over the largest magnitude of
-the reference, and probabilities by their largest absolute difference. Every integer
-decision is compared exactly: an argmax, a feature being on, a generated id. Measured
-2026-11-23 on CPU, torch 2.12.0, one thread, on this file's model and rows:
+the reference, and probabilities by their largest absolute difference. A phonological
+output is compared as the probability of every table row. Every integer decision is
+compared exactly: an argmax, a chosen row, a generated id. Measured 2026-11-27 on CPU,
+torch 2.12.0, one thread, on this file's model and rows:
 
 ====================================  =======  ==============================
 check                                 honest   the control that must move
 ====================================  =======  ==============================
-every position moved by 17            3.4e-07  some of them moved: 6.5e-02
-eval against train, dropout off       4.5e-07  dropout left on: 4.1e-01
-a step at a time against one pass     1.2e-07  none in the test; see below
-a padded batch against a row alone    3.3e-07  none in the test; see below
+every position moved by 17            3.7e-07  some of them moved: 2.4e-02
+eval against train, dropout off       3.7e-07  dropout left on: 2.2e-01
+a step at a time against one pass     1.5e-07  none in the test; see below
+a padded batch against a row alone    3.4e-07  none in the test; see below
 ====================================  =======  ==============================
 
 ``NOISE`` is 1e-5, over twenty times the largest honest figure. The last two rows have no
 control inside the test, because the only thing that moves them is a defect. Each defect
-was planted in the code, where it fails these tests, and measured on a trained model of
-``d_model=64``: a decoder that places tokens differently in the loop moved the third by
-7.7e-01, and encoders that read their padding moved the fourth by 4.1e-01.
+was planted in the code, where it fails these tests, and measured 2026-11-23 on a trained
+model of ``d_model=64``: a decoder that places tokens differently in the loop moved the
+third by 7.7e-01, and encoders that read their padding moved the fourth by 4.1e-01.
 
 **Generated ids are compared exactly, which is safe here by measurement.** Batching moves
-the encoding by 7e-07, and an argmax within that of a tie could flip for a reason that has
-nothing to do with padding. On this model, these rows and this cap the smallest
-orthographic argmax margin is 2.6e-04 and the smallest ``|P(ON) - 0.5|`` is 2.6e-04, over
-all five pathways, about 360 times the perturbation. The seed was picked for that out of
-forty. If a change to the rows or the model makes the id comparison fail by one token,
-suspect that margin first.
+the encoding by 9.5e-07, and a choice within that of a tie could flip for a reason that
+has nothing to do with padding. On this model, these rows and this cap the smallest
+orthographic argmax margin is 5.8e-04, and the smallest margin of a phonological choice,
+between two kinds or between two phonemes, is 1.4e-03, over all five pathways. That is
+about 600 times the perturbation. The seed was picked for that out of forty. A seed's
+margins hold for one orthographic vocabulary and one phoneme table, so sweep again when
+either changes. If a change to the rows or the model makes the id comparison fail by one
+token, suspect that margin first.
 """
 
 import copy
@@ -106,7 +109,7 @@ def vocab(shared_tokenizer):
 
 @pytest.fixture(scope="module")
 def model(vocab):
-    return Model(ModelConfig(vocab=vocab, d_model=32, nhead=2, seed=17)).eval()
+    return Model(ModelConfig(vocab=vocab, d_model=32, nhead=2, seed=11)).eval()
 
 
 @pytest.fixture(scope="module")
@@ -136,8 +139,10 @@ def alone(shared_tokenizer, row: int) -> BridgeBatch:
 
 
 def logits(model: Model, pathway: str, batch: BridgeBatch, train: bool = False) -> dict:
-    """Teacher-forced logits of ``pathway``: the encoders read the input and the decoders
-    are fed the target, as ``TrainingPipeline.forward`` wires them."""
+    """Teacher-forced outputs of ``pathway``: the encoders read the input and the decoders
+    are fed the target, as ``TrainingPipeline.forward`` wires them. Orthography comes back
+    as logits. Phonology comes back as the probability of every table row: the model
+    returns its logarithm, which is minus infinity for a row that is never written."""
     kwargs = {}
     for modality, side in PATHWAY_INPUTS[pathway]:
         part = getattr(batch.input if side == "enc" else batch.target, modality)
@@ -146,17 +151,14 @@ def logits(model: Model, pathway: str, batch: BridgeBatch, train: bool = False) 
     model.train(train)
     try:
         with torch.no_grad():
-            return model(task=pathway, **kwargs)
+            out = model(task=pathway, **kwargs)
+        return {key: value.exp() if key == "phon" else value for key, value in out.items()}
     finally:
         model.eval()
 
 
 def generate(model: Model, pathway: str, inputs, start: torch.Tensor):
     return model.generate(inputs, pathway, max_new_tokens=CAP, orth_start=start, deterministic=True)
-
-
-def phon_features(result, row: int) -> list[tuple[int, ...]]:
-    return [tuple(sorted(t.tolist())) for t in result.phon_tokens[row]]
 
 
 @pytest.mark.parametrize("pathway", PATHWAYS)
@@ -294,25 +296,14 @@ def test_generating_step_by_step_equals_decoding_the_result_at_once(model, batch
                     assert int(step.argmax()) == int(at_once[row, :, 1 + k].argmax())
                     compared += 1
         if "phon" in PATHWAY_IO[pathway][1]:
-            length = len(result.phon_tokens[0])
-            multihot = torch.zeros(
-                (len(ROWS), length, model.phonological_vocabulary_size), dtype=torch.long
-            )
-            for row, positions in enumerate(result.phon_tokens):
-                for position, features in enumerate(positions):
-                    multihot[row, position, features] = 1
-            decoded = model.phonology_decoder(
-                tgt=model.embed_phon_vectors(multihot),
-                memory=memory,
-                tgt_key_padding_mask=torch.zeros((len(ROWS), length), dtype=torch.bool),
-            )
-            on = torch.softmax(
-                model.linear_phonology_decoder(decoded).view(len(ROWS), length, 2, -1), dim=2
-            )[:, :, 1]
+            tokens = result.phon_tokens
+            at_once = model._decode_phon(memory, tokens, torch.zeros_like(tokens, dtype=torch.bool))
             for row, history in enumerate(result.phon_probs):
-                for k, step in enumerate(history):
-                    assert float((step - on[row, k]).abs().max()) < NOISE
-                    assert torch.equal(step > 0.5, on[row, k] > 0.5)
+                # Position k of the pass predicts the token the loop wrote at 1 + k.
+                for k, step in enumerate(history[1:]):
+                    assert float((step - at_once[row, :, k].exp()).abs().max()) < NOISE
+                    chosen = model.choose_phon_rows(at_once[row, :, k])
+                    assert int(model.choose_phon_rows(step.log())) == int(chosen)
                     compared += 1
     assert compared >= len(ROWS), "control: nothing was generated, so nothing was compared"
 
@@ -325,8 +316,7 @@ def test_a_padded_batch_scores_each_row_as_the_row_alone(model, shared_tokenizer
     batched = logits(model, pathway, batch)
     for row in range(len(ROWS)):
         for key, single in logits(model, pathway, alone(shared_tokenizer, row)).items():
-            width = single.shape[-1] if key == "orth" else single.shape[2]
-            beside = batched[key][row : row + 1, :, :width]
+            beside = batched[key][row : row + 1, :, : single.shape[-1]]
             assert deviation(single, beside) < NOISE, (key, row)
             assert torch.equal(single.argmax(1), beside.argmax(1)), (key, row)
 
@@ -341,18 +331,17 @@ def test_a_padded_batch_generates_each_row_as_the_row_alone(
     batched = generate(model, pathway, batch.input, start)
     for row in range(len(ROWS)):
         single = generate(model, pathway, alone(shared_tokenizer, row).input, start[row : row + 1])
-        if "orth" in PATHWAY_IO[pathway][1]:
-            ours, theirs = single.orth_tokens[0].tolist(), batched.orth_tokens[row].tolist()
-            eos = vocab.orth_eos_id
+        for modality, eos, start_length in (
+            ("orth", vocab.orth_eos_id, 2),
+            ("phon", vocab.phon_eos_row, 1),
+        ):
+            if modality not in PATHWAY_IO[pathway][1]:
+                continue
+            ours = getattr(single, f"{modality}_tokens")[0].tolist()
+            theirs = getattr(batched, f"{modality}_tokens")[row].tolist()
             end = ours.index(eos) + 1 if eos in ours else len(ours)
-            assert theirs[:end] == ours[:end], (pathway, ROWS[row])
-            assert len(ours) > 2
-        if "phon" in PATHWAY_IO[pathway][1]:
-            ours, theirs = phon_features(single, 0), phon_features(batched, row)
-            ends = [i for i, features in enumerate(ours) if vocab.phon_eos_id in features]
-            end = ends[0] + 1 if ends else len(ours)
-            assert theirs[:end] == ours[:end], (pathway, ROWS[row])
-            assert len(ours) > 1
+            assert theirs[:end] == ours[:end], (pathway, modality, ROWS[row])
+            assert len(ours) > start_length
 
 
 @pytest.fixture(scope="module")
@@ -373,9 +362,9 @@ def test_rows_past_sixty_tokens_train_evaluate_and_generate(
     every tensor of the batch, input and target, is at least 60 tokens wide.
 
     Training is one optimizer step with a finite loss that moves the weights. Evaluation
-    is finite losses and metrics. Generation writes 60 tokens after the start: the
-    samplers are scripted never to emit ``[EOS]``, so the decoder is run at every length
-    up to 62, where an untrained model might stop early by chance.
+    is finite losses and metrics. Generation writes 60 tokens after the start: what each
+    modality writes is scripted never to be ``[EOS]``, so the decoder is run at every
+    length up to 62, where an untrained model might stop early by chance.
     """
     rows = slice(0, len(LONG))
     batch = long_dataset[rows]
@@ -401,12 +390,8 @@ def test_rows_past_sixty_tokens_train_evaluate_and_generate(
         model, "ortho_sample", lambda probs, deterministic: torch.full((len(LONG), 1), letter)
     )
 
-    def one_feature(probs, deterministic):
-        embedding_input = torch.zeros((len(LONG), vocab.phon_vocab_size), dtype=torch.long)
-        embedding_input[:, 0] = 1
-        return embedding_input[:, :-1], embedding_input
-
-    monkeypatch.setattr(model, "phono_sample", one_feature)
+    phoneme = shared_tokenizer.phoneme_tokenizer.phoneme_table.row_index["K"]
+    monkeypatch.setattr(model, "choose_phon_rows", lambda _: torch.full((len(LONG),), phoneme))
     written = model.generate(
         batch.input,
         pathway,
@@ -417,4 +402,4 @@ def test_rows_past_sixty_tokens_train_evaluate_and_generate(
     if "orth" in PATHWAY_IO[pathway][1]:
         assert written.orth_tokens.shape == (len(LONG), 62)
     if "phon" in PATHWAY_IO[pathway][1]:
-        assert [len(row) for row in written.phon_tokens] == [61] * len(LONG)
+        assert written.phon_tokens.shape == (len(LONG), 61)

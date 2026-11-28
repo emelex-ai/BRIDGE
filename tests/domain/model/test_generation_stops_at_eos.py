@@ -1,6 +1,6 @@
 """A finished sequence stops contributing content (issue #231).
 
-Both decoder loops run until *every* sequence in the batch has emitted `[EOS]`, because a
+The decoder loop runs until *every* sequence in the batch has emitted `[EOS]`, because a
 dense batch cannot stop early for one row. `CharacterTokenizer.decode` strips `[EOS]`
 rather than stopping at it, so anything a finished row went on to sample would reach the
 caller as part of the word.
@@ -10,25 +10,26 @@ So the returned tensor is self-describing, content then `[EOS]` then padding, an
 produces the right string as it is. ``docs/decisions/0009`` carries the measurements.
 
 **Batch invariance is exact here, but only just, and only on this configuration.** Batching
-perturbs `global_encoding` by up to about 1e-06, and `phono_sample` thresholds a probability
-at `> 0.5`, so a feature sitting within an ulp of 0.5 can flip between a solo and a batched
-run. That is unrelated to padding, and it has been observed elsewhere in the lexicon. It
-does not reach these tests: measured in this exact configuration (seed 75, `MIXED`, a cap
-of 28, CPU, an orthographic vocabulary of 125, the phoneme table of
-``docs/decisions/0018``), the smallest `|P(ON) - 0.5|` on `o2p` is 1.7e-03, about 1700
-times the perturbation, and the smallest orthographic argmax margin is 5.0e-05, about 50
-times it. The seed was chosen by that measurement, out of 200: it is one
-of six on which `p2o` ends two rows at different steps and every test here passes, and of
-those it has the widest orthographic margin. If a future edit to the model config or the
-word list makes an invariance test below fail by a single feature or a single character,
-suspect that knife edge before suspecting the padding guard.
+perturbs `global_encoding` by up to about 1e-06, and every token is a choice between
+probabilities, so two that sit within that of each other can change places between a solo
+and a batched run. That is unrelated to padding, and it has been observed elsewhere in the
+lexicon. It does not reach these tests: measured in this exact configuration (seed 75,
+`MIXED`, a cap of 28, CPU, an orthographic vocabulary of 125, the phoneme table of
+``docs/decisions/0018`` and the two readers of ``docs/decisions/0019``), the smallest
+margin of a phonological choice on `o2p`, between two kinds or between two phonemes, is
+8.0e-04, about 950 times the perturbation, and the smallest orthographic argmax margin is
+5.0e-05, about 60 times it. The seed was chosen by that measurement, out of 200: it is one
+of seven on which `p2o` ends two rows at different steps and every test here passes, and
+of those it has the widest orthographic margin. If a future edit to the model config or
+the word list makes an invariance test below fail by a single token, suspect that knife
+edge before suspecting the padding guard.
 
-**The seed holds for one orthographic vocabulary size and one phoneme table.** A seed's
-draws depend on the shape of every parameter drawn before them, so a character added to
-the vocabulary changes what every seed generates: the seed that suited a vocabulary of 109
-ends no row of `p2o` at 125. A phoneme's features set what its embedding is, so a row edit
-moves the margins: the same seed had 8.0e-05 on the table before record 0018. When either
-changes, sweep the seeds again by the rule above.
+**The seed holds for one orthographic vocabulary size, one phoneme table and one pair of
+readers.** A seed's draws depend on the shape of every parameter drawn before them, so a
+character added to the vocabulary changes what every seed generates: the seed that suited
+a vocabulary of 109 ends no row of `p2o` at 125. A phoneme's features set what its
+embedding is, and the readers set what is written from a state, so either moves the
+phonological margins. When any of them changes, sweep the seeds again by the rule above.
 
 **The oracle throughout is batch invariance.** A causal decoder's rows are independent, so
 what a word generates must not depend on which other words share its batch. That is a
@@ -80,13 +81,8 @@ def first_index(row, value):
     return next((i for i, v in enumerate(row) if v == value), None)
 
 
-def phon_feature_sets(result, item):
-    """The feature indices active at each position, as sorted tuples."""
-    return [tuple(sorted(int(x) for x in t.reshape(-1).tolist())) for t in result.phon_tokens[item]]
-
-
-def phon_first_eos(sets, eos_id):
-    return next((i for i, features in enumerate(sets) if eos_id in features), None)
+def phon_rows(result):
+    return result.phon_tokens.tolist()
 
 
 # An untrained model terminates wherever it happens to. On this word list `p2o` ends two
@@ -313,62 +309,57 @@ def test_the_probability_history_still_marks_where_content_ends(tokenizer, model
 
 
 def test_nothing_but_padding_follows_the_phonological_eos(tokenizer, model, vocab):
-    """The same defect on the phonological loop.
+    """The same defect on the phonological side of the loop.
 
     Stochastic sampling with a fixed seed, because greedy decoding on an untrained model
     terminates every item within a step of the others, which leaves next to nothing after
-    an `[EOS]` to look at. A padded phonological position is the one-hot at
-    ``phon_pad_id``, which is the encoding ``phono_sample`` already uses for an all-off
-    vector rather than a new convention.
+    an `[EOS]` to look at.
     """
     torch.manual_seed(3)
-    result = generate(model, tokenizer, MIXED * 3, "o2p", deterministic=False)
+    rows = phon_rows(generate(model, tokenizer, MIXED * 3, "o2p", deterministic=False))
 
     terminated = 0
-    for item in range(len(result.phon_tokens)):
-        sets = phon_feature_sets(result, item)
-        eos = phon_first_eos(sets, vocab.phon_eos_id)
+    for item, row in enumerate(rows):
+        eos = first_index(row, vocab.phon_eos_row)
         if eos is None:
             continue
         terminated += 1
-        for position, features in enumerate(sets[eos + 1 :], start=eos + 1):
-            assert features == (vocab.phon_pad_id,), (
-                f"phonological item {item} position {position} holds {features} after its "
-                f"[EOS] at {eos}"
-            )
-    assert terminated, "no phonological item terminated, so this batch cannot see the defect"
+        after = row[eos + 1 :]
+        assert set(after) <= {vocab.phon_pad_row}, (
+            f"phonological item {item} holds {after} after its [EOS] at {eos}"
+        )
+    assert terminated >= 2, (
+        f"only {terminated} phonological items terminated, so this batch barely sees the defect"
+    )
 
 
 def test_phonological_content_does_not_depend_on_the_rest_of_the_batch(tokenizer, model, vocab):
     """Batch invariance for phonology, up to and including each item's `[EOS]`."""
-    batched = generate(model, tokenizer, MIXED, "o2p")
+    batched = phon_rows(generate(model, tokenizer, MIXED, "o2p"))
 
     for item, word in enumerate(MIXED):
-        alone = generate(model, tokenizer, [word], "o2p")
-        alone_sets = phon_feature_sets(alone, 0)
-        batch_sets = phon_feature_sets(batched, item)
-        cut = phon_first_eos(alone_sets, vocab.phon_eos_id)
-        end = len(alone_sets) if cut is None else cut + 1
-        assert batch_sets[:end] == alone_sets[:end], (
+        alone = phon_rows(generate(model, tokenizer, [word], "o2p"))[0]
+        eos = first_index(alone, vocab.phon_eos_row)
+        end = len(alone) if eos is None else eos + 1
+        assert batched[item][:end] == alone[:end], (
             f"{word!r}: phonological content differs between a batch and a solo run"
         )
 
 
-def test_phonological_padding_uses_the_existing_all_off_encoding(tokenizer, model, vocab):
-    """The padded row must be the convention the sampler already uses, not a new one.
-
-    ``phono_sample`` switches on ``phon_pad_id`` for a vector with every feature off, so a
-    suppressed position is indistinguishable in form from a legitimately empty one. Anything
-    else would need every downstream consumer to learn a second way of saying "nothing here".
+def test_phonological_padding_and_the_start_are_never_written_as_content(tokenizer, model, vocab):
+    """Oracle: invariant. ``[PAD]`` and ``[BOS]`` are never labels, so the decoder gives
+    them no probability. ``[BOS]`` therefore sits at position 0 and nowhere else, and
+    ``[PAD]`` only after an ``[EOS]``, where the loop puts it. In orthography ``[PAD]`` is
+    an ordinary token the model can sample mid-word; here it cannot be.
     """
     torch.manual_seed(3)
-    result = generate(model, tokenizer, MIXED * 3, "o2p", deterministic=False)
+    rows = phon_rows(generate(model, tokenizer, MIXED * 3, "o2p", deterministic=False))
 
-    padded = [
-        features
-        for item in range(len(result.phon_tokens))
-        for features in phon_feature_sets(result, item)
-        if features == (vocab.phon_pad_id,)
-    ]
-    assert padded, "no padded phonological position was produced, so this asserts nothing"
-    assert all(len(features) == 1 for features in padded)
+    padded = 0
+    for row in rows:
+        assert row[0] == vocab.phon_bos_row and vocab.phon_bos_row not in row[1:]
+        eos = first_index(row, vocab.phon_eos_row)
+        content = row if eos is None else row[:eos]
+        assert vocab.phon_pad_row not in content
+        padded += row.count(vocab.phon_pad_row)
+    assert padded, "no padded phonological position was produced, so this asserts little"

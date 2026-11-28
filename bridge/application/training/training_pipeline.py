@@ -54,16 +54,6 @@ class TrainingPipeline:
         caller's own ``model.to(...)`` stands. See ``docs/decisions/0012``."""
         return self.model.device
 
-    @property
-    def phon_reps(self) -> torch.Tensor:
-        """The phonetic-feature block, on whatever device the model is on right now.
-
-        Derived, not stored: a model may move after the pipeline is built
-        (``docs/decisions/0012``), and ``cdist`` raises on a table left on the old device.
-        ``load_phoneme_table`` is cached per device, so this costs a dict lookup.
-        """
-        return load_phoneme_table(device=self.device).phonetic_features
-
     def forward(self, batch: BridgeBatch) -> dict[str, torch.Tensor]:
         """Run the configured pathway over one batch.
 
@@ -97,8 +87,9 @@ class TrainingPipeline:
         losses: dict[str, torch.Tensor] = {}
 
         if pathway in WRITES_PHON:
-            losses["phon_loss"] = torch.nn.functional.cross_entropy(
-                logits["phon"], target.phon.labels, ignore_index=vocab.phon_pad_id
+            # The model returns log-probabilities for phonology, already normalised.
+            losses["phon_loss"] = torch.nn.functional.nll_loss(
+                logits["phon"], target.phon.labels, ignore_index=vocab.phon_pad_row
             )
 
         if pathway in WRITES_ORTH:
@@ -121,9 +112,14 @@ class TrainingPipeline:
         vocab = self.model.model_config.vocab
         metrics: dict[str, float] = {}
         if pathway in WRITES_PHON:
+            # The table is read on whatever device the model is on right now: a model
+            # may move after the pipeline is built (docs/decisions/0012). The load is
+            # cached per device.
             metrics.update(
                 calculate_phon_metrics(
-                    logits, target.phon.labels, self.phon_reps, phon_pad_id=vocab.phon_pad_id
+                    self.model.choose_phon_rows(logits["phon"].transpose(1, 2)),
+                    target.phon.labels,
+                    load_phoneme_table(device=self.device),
                 )
             )
         if pathway in WRITES_ORTH:

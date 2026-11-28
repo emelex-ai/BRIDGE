@@ -1,27 +1,18 @@
-"""Pins the per-field validation rules of ``GenerationOutput``.
+"""Pins the validation rules of ``GenerationOutput``.
 
-One validator, ``validate_nested_tensors``, walks all four nested fields, and each field's
-rules differ only in the per-element check it is handed. The asymmetries below are the
-whole point of this file:
-
-* ``orth_probs`` is a softmax over the orthographic vocabulary -> must sum to 1
-* ``phon_probs`` is an independent per-feature probability -> must NOT be required to
-  sum to 1, but must stay within [0, 1]
-* ``phon_vecs`` is a sampled binary feature vector -> must be exactly 0 or 1
-* ``phon_tokens`` holds active feature indices -> unconstrained beyond being 1-D
+Both modalities have one form: probabilities as ``[row][step]`` lists of distributions,
+and tokens as a ``(batch, sequence)`` tensor of ids. Every rule is checked on each.
 """
 
 import pytest
 import torch
 
 from bridge.domain.datamodels import GenerationOutput
-from bridge.domain.datamodels.generate_models import (
-    check_is_distribution,
-    validate_nested_tensors,
-)
+from bridge.domain.datamodels.generate_models import check_is_distribution, validate_probabilities
 
 BATCH = 2
 GLOBAL = torch.randn(BATCH, 1, 8)
+MODALITIES = ["orth", "phon"]
 
 
 def nested(*values):
@@ -33,7 +24,7 @@ def simplex():
     return [[torch.softmax(torch.randn(5), dim=0)] for _ in range(BATCH)]
 
 
-def orth_tokens():
+def tokens():
     return torch.zeros((BATCH, 3), dtype=torch.long)
 
 
@@ -41,95 +32,73 @@ def build(**kwargs):
     return GenerationOutput(global_encoding=GLOBAL, **kwargs)
 
 
-def phon_kwargs(**over):
-    kwargs = {
-        "phon_probs": nested(0.5, 0.5, 0.5),
-        "phon_vecs": nested(0.0, 1.0, 0.0),
-        "phon_tokens": nested(3.0, 7.0),
-    }
-    kwargs.update(over)
+def fields(modality, **over):
+    """A valid pair of fields for one modality, with any of them replaced."""
+    kwargs = {f"{modality}_probs": simplex(), f"{modality}_tokens": tokens()}
+    kwargs.update({f"{modality}_{name}": value for name, value in over.items()})
     return kwargs
 
 
-def test_orthographic_only_output_is_valid():
-    build(orth_probs=simplex(), orth_tokens=orth_tokens())
-
-
-def test_phonological_only_output_is_valid():
-    build(**phon_kwargs())
+@pytest.mark.parametrize("modality", MODALITIES)
+def test_one_modality_alone_is_valid(modality):
+    build(**fields(modality))
 
 
 def test_both_modalities_is_valid():
-    build(orth_probs=simplex(), orth_tokens=orth_tokens(), **phon_kwargs())
+    build(**fields("orth"), **fields("phon"))
 
 
-def test_orth_probs_must_sum_to_one():
-    with pytest.raises(ValueError, match="probabilities must sum to 1"):
-        build(orth_probs=nested(0.5, 0.5, 0.5), orth_tokens=orth_tokens())
+@pytest.mark.parametrize("modality", MODALITIES)
+def test_probabilities_must_sum_to_one(modality):
+    with pytest.raises(ValueError, match=f"{modality}_probs probabilities must sum to 1"):
+        build(**fields(modality, probs=nested(0.5, 0.5, 0.5)))
 
 
-def test_phon_probs_need_NOT_sum_to_one():
-    """Per-feature independent probabilities. Requiring a simplex here would reject
-    every real phonological generation."""
-    build(**phon_kwargs(phon_probs=nested(0.9, 0.9, 0.9)))
-
-
-def test_phon_probs_must_stay_within_unit_range():
+@pytest.mark.parametrize("modality", MODALITIES)
+def test_probabilities_must_stay_within_unit_range(modality):
+    """A row can sum to one and still hold a value no probability takes."""
     with pytest.raises(ValueError, match="probabilities must be between 0 and 1"):
-        build(**phon_kwargs(phon_probs=nested(1.5, 0.2, 0.1)))
+        build(**fields(modality, probs=nested(1.5, -0.5)))
 
 
-def test_phon_probs_reject_negative_values():
-    with pytest.raises(ValueError, match="probabilities must be between 0 and 1"):
-        build(**phon_kwargs(phon_probs=nested(-0.1, 0.2, 0.1)))
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64])
+def test_a_softmax_is_a_distribution_in_every_float_dtype(dtype):
+    """Oracle: a softmax row sums to one up to the rounding of its dtype. A tolerance
+    fixed at float32's refuses every half-precision row (issue #233)."""
+    generator = torch.Generator().manual_seed(0)
+    logits = (torch.randn(2000, 125, generator=generator, dtype=torch.float64) * 5).to(dtype)
+    check_is_distribution(torch.softmax(logits, dim=-1), "probs")
 
 
-def test_phon_vecs_must_be_binary():
-    with pytest.raises(ValueError, match="must contain only binary values"):
-        build(**phon_kwargs(phon_vecs=nested(0.0, 0.5, 1.0)))
+def test_the_tolerance_is_the_dtypes_and_no_looser():
+    """Rows that sum to 1.001: inside half precision's rounding, far outside float32's."""
+    off = torch.tensor([[0.5, 0.501]])
+    check_is_distribution(off.to(torch.float16), "probs")
+    with pytest.raises(ValueError, match="must sum to 1"):
+        check_is_distribution(off.to(torch.float32), "probs")
+    with pytest.raises(ValueError, match="must sum to 1"):
+        check_is_distribution(torch.tensor([[0.5, 0.6]], dtype=torch.float16), "probs")
 
 
-def test_phon_tokens_are_unconstrained_indices():
-    """Feature indices are neither binary nor within [0, 1]."""
-    build(**phon_kwargs(phon_tokens=nested(3.0, 17.0, 29.0)))
-
-
-@pytest.mark.parametrize("field", ["orth_probs", "phon_probs", "phon_vecs", "phon_tokens"])
-def test_nested_fields_reject_non_list_of_lists(field):
-    """The shape guard lives in ``validate_nested_tensors``.
-
-    It is only reachable by calling the validator directly: pydantic coerces a bare
+@pytest.mark.parametrize("modality", MODALITIES)
+def test_probabilities_must_be_a_list_of_lists(modality):
+    """Only reachable by calling the validator directly: pydantic coerces a bare
     ``list[Tensor]`` into ``list[list[Tensor]]`` (a 1-D tensor is iterable) before the
     model validator runs, so through ``GenerationOutput`` the rank check fires instead.
     """
     with pytest.raises(ValueError, match="must be a list of lists of tensors"):
-        validate_nested_tensors([torch.tensor([0.5])], field)
+        validate_probabilities([torch.tensor([0.5])], f"{modality}_probs")
 
 
-@pytest.mark.parametrize("field", ["orth_probs", "phon_probs", "phon_vecs", "phon_tokens"])
-def test_nested_fields_accept_none(field):
-    assert validate_nested_tensors(None, field) is None
+def test_absent_probabilities_are_valid():
+    assert validate_probabilities(None, "orth_probs") is None
 
 
-@pytest.mark.parametrize("field", ["orth_probs", "phon_probs", "phon_vecs", "phon_tokens"])
-def test_nested_fields_reject_two_dimensional_tensors(field):
-    kwargs = (
-        {"orth_tokens": orth_tokens(), "orth_probs": simplex()}
-        if field == "orth_probs"
-        else phon_kwargs()
-    )
-    kwargs[field] = [[torch.zeros(2, 2)] for _ in range(BATCH)]
-    with pytest.raises(ValueError, match="must be 1-dimensional"):
-        build(**kwargs)
-
-
-def test_a_structural_error_names_the_field_and_position():
-    kwargs = {
-        "orth_probs": [[torch.zeros(2, 2)] for _ in range(BATCH)],
-        "orth_tokens": orth_tokens(),
-    }
-    with pytest.raises(ValueError, match=r"orth_probs\[0\]\[0\]"):
-        build(**kwargs)
+@pytest.mark.parametrize("modality", MODALITIES)
+def test_a_structural_error_names_the_field_and_position(modality):
+    probs = [[torch.zeros(2, 2)] for _ in range(BATCH)]
+    with pytest.raises(ValueError, match=rf"{modality}_probs\[0\]\[0\] must be 1-dimensional"):
+        build(**fields(modality, probs=probs))
 
 
 def test_a_numeric_error_names_the_field():
@@ -139,7 +108,7 @@ def test_a_numeric_error_names_the_field():
     is worth less than that.
     """
     with pytest.raises(ValueError, match="orth_probs probabilities must sum to 1"):
-        build(orth_probs=nested(0.1, 0.1), orth_tokens=orth_tokens())
+        build(**fields("orth", probs=nested(0.1, 0.1)))
 
 
 def test_at_least_one_modality_required():
@@ -147,73 +116,60 @@ def test_at_least_one_modality_required():
         build()
 
 
-def test_orth_probs_and_tokens_must_appear_together():
+@pytest.mark.parametrize("modality", MODALITIES)
+@pytest.mark.parametrize("missing", ["probs", "tokens"])
+def test_probabilities_and_tokens_must_appear_together(modality, missing):
+    other = "phon" if modality == "orth" else "orth"
     with pytest.raises(ValueError, match="must either both be present or both be None"):
-        build(orth_probs=simplex(), **phon_kwargs())
+        build(**fields(modality, **{missing: None}), **fields(other))
 
 
-def test_all_three_phonological_fields_must_appear_together():
-    with pytest.raises(ValueError, match="All phonological components"):
-        build(phon_probs=nested(0.5, 0.5), orth_probs=simplex(), orth_tokens=orth_tokens())
+@pytest.mark.parametrize("modality", MODALITIES)
+def test_probabilities_batch_size_must_match_global_encoding(modality):
+    one_row = [[torch.softmax(torch.randn(5), dim=0)]]
+    with pytest.raises(ValueError, match=f"{modality}_probs batch size mismatch"):
+        build(**fields(modality, probs=one_row))
 
 
-def test_orth_batch_size_must_match_global_encoding():
-    with pytest.raises(ValueError, match="orth_probs batch size mismatch"):
-        build(
-            orth_probs=[[torch.softmax(torch.randn(5), dim=0)]],  # batch of 1 vs global's 2
-            orth_tokens=orth_tokens(),
-        )
-
-
-def test_orth_tokens_batch_size_must_match_global_encoding():
-    with pytest.raises(ValueError, match="orth_tokens batch size mismatch"):
-        build(orth_probs=simplex(), orth_tokens=torch.zeros((1, 3), dtype=torch.long))
-
-
-@pytest.mark.parametrize("field", ["phon_probs", "phon_vecs", "phon_tokens"])
-def test_phonological_batch_mismatch_names_the_field(field):
-    kwargs = phon_kwargs()
-    kwargs[field] = [[torch.tensor([1.0])]]  # batch of 1 vs global's 2 (binary-safe)
-    with pytest.raises(ValueError, match=f"{field} batch size mismatch"):
-        build(**kwargs)
+@pytest.mark.parametrize("modality", MODALITIES)
+def test_tokens_batch_size_must_match_global_encoding(modality):
+    with pytest.raises(ValueError, match=f"{modality}_tokens batch size mismatch"):
+        build(**fields(modality, tokens=torch.zeros((1, 3), dtype=torch.long)))
 
 
 def test_global_encoding_must_be_three_dimensional():
     with pytest.raises(ValueError, match="global_encoding must be 3-dimensional"):
-        GenerationOutput(
-            global_encoding=torch.randn(BATCH, 8),
-            orth_probs=simplex(),
-            orth_tokens=orth_tokens(),
-        )
+        GenerationOutput(global_encoding=torch.randn(BATCH, 8), **fields("orth"))
 
 
-def test_orth_tokens_must_be_integral():
-    with pytest.raises(ValueError, match="orth_tokens must have dtype torch.long or torch.int"):
-        build(orth_probs=simplex(), orth_tokens=torch.zeros((BATCH, 3)))
+@pytest.mark.parametrize("modality", MODALITIES)
+def test_tokens_must_be_integral(modality):
+    with pytest.raises(ValueError, match=f"{modality}_tokens must have dtype torch.long"):
+        build(**fields(modality, tokens=torch.zeros((BATCH, 3))))
 
 
-def test_orth_tokens_reject_negative_indices():
-    with pytest.raises(ValueError, match="orth_tokens cannot contain negative indices"):
-        build(orth_probs=simplex(), orth_tokens=torch.full((BATCH, 3), -1, dtype=torch.long))
+@pytest.mark.parametrize("modality", MODALITIES)
+def test_tokens_reject_negative_indices(modality):
+    with pytest.raises(ValueError, match=f"{modality}_tokens cannot contain negative indices"):
+        build(**fields(modality, tokens=torch.full((BATCH, 3), -1, dtype=torch.long)))
 
 
-def test_orth_tokens_must_be_two_dimensional():
-    with pytest.raises(ValueError, match="orth_tokens must be 2-dimensional"):
-        build(orth_probs=simplex(), orth_tokens=torch.zeros(BATCH, dtype=torch.long))
+@pytest.mark.parametrize("modality", MODALITIES)
+def test_tokens_must_be_two_dimensional(modality):
+    with pytest.raises(ValueError, match=f"{modality}_tokens must be 2-dimensional"):
+        build(**fields(modality, tokens=torch.zeros(BATCH, dtype=torch.long)))
 
 
 def test_rows_of_unequal_length_are_a_validation_error():
     """Batching the numeric check must not let a shape mismatch escape as RuntimeError.
 
-    ``element_check`` runs once over every row stacked together rather than per
-    tensor. ``torch.stack`` raises a bare ``RuntimeError`` on ragged input, which would
-    bypass pydantic entirely, so the width is agreed in the structural walk instead.
+    The check runs once over every row stacked together rather than per tensor.
+    ``torch.stack`` raises a bare ``RuntimeError`` on ragged input, which would bypass
+    pydantic entirely, so the width is agreed in the structural walk instead.
     """
     with pytest.raises(ValueError, match="has length 3, expected 2"):
-        validate_nested_tensors(
-            [[torch.tensor([1.0, 0.0]), torch.tensor([0.5, 0.25, 0.25])]],
-            "orth_probs",
-            check_is_distribution,
+        validate_probabilities(
+            [[torch.tensor([1.0, 0.0]), torch.tensor([0.5, 0.25, 0.25])]], "orth_probs"
         )
 
 
@@ -221,16 +177,4 @@ def test_rows_on_different_devices_are_a_validation_error():
     """Same reason: ``torch.stack`` would raise past the validator."""
     meta = torch.tensor([1.0, 0.0], device="meta")
     with pytest.raises(ValueError, match="is on device"):
-        validate_nested_tensors(
-            [[torch.tensor([1.0, 0.0]), meta]], "orth_probs", check_is_distribution
-        )
-
-
-def test_phon_tokens_rows_stay_ragged():
-    """The width agreement must not leak onto the field that has no numeric check.
-
-    ``phon_tokens`` holds each position's active feature indices, and phonemes differ in
-    how many features they carry, so its rows are ragged by construction. Every
-    phon-producing pathway emits one.
-    """
-    validate_nested_tensors([[torch.tensor([1, 4, 9]), torch.tensor([2, 7])]], "phon_tokens", None)
+        validate_probabilities([[torch.tensor([1.0, 0.0]), meta]], "orth_probs")

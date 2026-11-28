@@ -198,6 +198,8 @@ finished = (written.orth_tokens == model.model_config.vocab.orth_eos_id).any(dim
 
 `orth_start` names the language of the first word only. A later change of language is the decoder's to emit, as a language token in its output.
 
+Both modalities come back in one form. `orth_tokens` and `phon_tokens` are `(batch, sequence)` ids, the start included: character ids, and phoneme row ids. `tok.phoneme_tokenizer.decode(spoken.phon_tokens.tolist())` gives the phonemes by name. `orth_probs` and `phon_probs` hold the distribution each token was chosen from.
+
 #### Choosing `max_new_tokens`
 
 `max_new_tokens` is keyword-only and required. It has no default, because the model holds no maximum length to fall back on. It must be a positive `int`.
@@ -213,18 +215,18 @@ So `"the word is gato"`, 16 characters with one change of language, takes 18. Se
 
 - **Too low cuts the output.** A cut row ends without `[EOS]`. Test the ids for it, as above. The decoded text cannot tell you: a cut row can decode to the same string as a finished shorter one.
 - **Too high costs time, not correctness.** A finished row writes padding from its `[EOS]` on, and the loop stops once every row has finished. One row that never finishes runs the whole batch to the cap, and each step decodes everything written so far. An untrained model can write to the cap on every row.
-- **Phonology finishes on a feature.** A phonological position is a set of features. A row is finished when the `[EOS]` feature is on at one of its positions, alone or beside others.
+- **Both modalities finish the same way.** A row is finished when it holds its `[EOS]` id: `vocab.orth_eos_id` in `orth_tokens`, and `vocab.phon_eos_row` in `phon_tokens`.
 
 ---
 
 ## Two phoneme id spaces
 
-The single easiest way to get silently wrong output. Both are `torch.long` and only naming separates them.
+Both are `torch.long` and only naming separates them. Every phonological id a caller is handed is a row id. Feature ids stay inside the table.
 
 | space | range | indexes | where it appears |
 |---|---|---|---|
-| **row** | 0–97 | *which phoneme*, a row of the feature table | the phonological `ids` of an input and of a target, `Model.embed_phon_tokens` |
-| **feature** | 0–35 | *which phonetic feature*, a column | `GenerationOutput.phon_tokens`, `PhonemeTokenizer.decode`, `VocabSpec.phon_*_id`, the phonological `labels` of a target |
+| **row** | 0–97 | *which phoneme*, a row of the feature table | the phonological `ids` and `labels` of an input and of a target, `GenerationOutput.phon_tokens`, `VocabSpec.phon_*_row`, `Model.embed_phon_tokens`, `PhonemeTokenizer.decode` |
+| **feature** | 0–35 | *which phonetic feature*, a column | what `PhonemeTable.features_of(row)` returns, and the rows of the model's phonological embedding |
 
 ```python
 from bridge import load_phoneme_table
@@ -412,6 +414,8 @@ Each event's `metrics` also carry `input` and `target`, the strings of the rows 
 ## Phonological representations
 
 Phonemes are encoded against the feature table at [`bridge/core/phonreps.csv`](bridge/core/phonreps.csv) (31 distinctive features) augmented with 5 special tokens (`[BOS]`, `[EOS]`, `[UNK]`, `[SPC]`, `[PAD]`). A phoneme's embedding is the mean of its active feature embeddings, never a free parameter of its own, so phonemes sharing features share embedding mass. The table holds 93 phonemes: the ARPAbet set, and seven Spanish sounds ARPAbet lacks, such as the trill of "perro" and the "ñ" of "niño". Every word of both bundled lexicons encodes without `[UNK]`. Pronunciations are looked up from the bundled lexicons. A word no lexicon holds has no phonology: its input carries `phon=None`, and it cannot be a target.
+
+The decoder writes a phoneme through the same features. It scores the 31 features, a phoneme's score is the sum of the scores of the features it has, and one choice is made among the table's phonemes, so it writes only real phonemes. A separate choice says whether a phoneme comes next at all, or the end of the row or a gap between words. [`docs/architecture.md`](docs/architecture.md) has the detail.
 
 The feature inventory is based on the phonological vectors from [Traindata](https://github.com/MCooperBorkenhagen/Traindata).
 

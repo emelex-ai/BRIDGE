@@ -6,7 +6,7 @@ No length is built into the model, so ``Model.generate`` takes the cap from its 
 * It is **required**. There is no default to fall back on, and omitting it raises.
 * It counts tokens written **after the start**: ``[LANG, BOS]`` for orthography and
   ``[BOS]`` for phonology. A cap of ``n`` gives a row of at most ``2 + n`` orthographic
-  tokens, or ``1 + n`` phonological positions.
+  tokens, or ``1 + n`` phonological ones.
 * A row **stops at** ``[EOS]`` **or at the cap**, whichever comes first.
 * A row that reaches the cap is **cut and has no** ``[EOS]``, which is how a caller tells
   a cut row from a finished one.
@@ -14,11 +14,11 @@ No length is built into the model, so ``Model.generate`` takes the cap from its 
   set out, and the loop stops once every row has finished.
 * On ``op2op`` the one cap applies to **each** modality written.
 
-**The oracle is analytic throughout.** The samplers are scripted, so the step at which
-each row emits ``[EOS]`` is chosen by the test and every expected row is written out by
-hand from the contract. Nothing here depends on what an untrained model happens to emit.
-The sampler is an input, not the thing under test: the loops, the cap and the padding
-guard are real.
+**The oracle is analytic throughout.** What each modality writes at a step is scripted,
+so the step at which each row emits ``[EOS]`` is chosen by the test and every expected row
+is written out by hand from the contract. Nothing here depends on what an untrained model
+happens to emit. The choice of token is an input, not the thing under test: the loop, the
+cap and the padding guard are real.
 """
 
 import inspect
@@ -31,9 +31,9 @@ from bridge.domain.datamodels.pathways import PATHWAY_IO, PATHWAYS
 from bridge.domain.model import Model
 
 WORDS = ["cat", "dog", "hat"]
-# The orthographic token and the phonological feature a scripted row emits until it ends.
+# The letter and the phoneme a scripted row emits until it ends.
 LETTER = "z"
-FEATURE = 0
+PHONEME = "K"
 
 
 @pytest.fixture(scope="module")
@@ -57,11 +57,12 @@ def start(shared_tokenizer):
 
 
 def scripted(monkeypatch, model, shared_tokenizer, eos_at):
-    """Make both samplers emit ``[EOS]`` for row ``b`` at step ``eos_at[b]``, counted from
-    zero, and never for a row whose entry is ``None``. Returns the number of steps each
-    loop took, filled in as the loops run."""
+    """Make both modalities emit ``[EOS]`` for row ``b`` at step ``eos_at[b]``, counted
+    from zero, and never for a row whose entry is ``None``. Returns the number of steps
+    each modality took, filled in as the loop runs."""
     vocab = model.model_config.vocab
     letter = shared_tokenizer.char_tokenizer.char_2_idx[LETTER]
+    phoneme = phoneme_row(shared_tokenizer)
     steps = {"orth": 0, "phon": 0}
 
     def ortho_sample(probs, deterministic):
@@ -69,28 +70,26 @@ def scripted(monkeypatch, model, shared_tokenizer, eos_at):
         steps["orth"] += 1
         return torch.tensor([[vocab.orth_eos_id if at == step else letter] for at in eos_at])
 
-    def phono_sample(probs, deterministic):
+    def choose_phon_rows(log_probs):
         step = steps["phon"]
         steps["phon"] += 1
-        presence = torch.zeros((len(eos_at), vocab.phon_vocab_size - 1), dtype=torch.long)
-        for row, at in enumerate(eos_at):
-            presence[row, vocab.phon_eos_id if at == step else FEATURE] = 1
-        embedding_input = torch.zeros((len(eos_at), vocab.phon_vocab_size), dtype=torch.long)
-        embedding_input[:, :-1] = presence
-        return presence, embedding_input
+        return torch.tensor([vocab.phon_eos_row if at == step else phoneme for at in eos_at])
 
     monkeypatch.setattr(model, "ortho_sample", ortho_sample)
-    monkeypatch.setattr(model, "phono_sample", phono_sample)
+    monkeypatch.setattr(model, "choose_phon_rows", choose_phon_rows)
     return steps
+
+
+def phoneme_row(shared_tokenizer) -> int:
+    return shared_tokenizer.phoneme_tokenizer.phoneme_table.row_index[PHONEME]
 
 
 def orth_rows(result) -> list[list[int]]:
     return result.orth_tokens.tolist()
 
 
-def phon_rows(result) -> list[list[tuple[int, ...]]]:
-    """The active features at each position of each row, as sorted tuples."""
-    return [[tuple(sorted(t.tolist())) for t in row] for row in result.phon_tokens]
+def phon_rows(result) -> list[list[int]]:
+    return result.phon_tokens.tolist()
 
 
 def writes(pathway: str, modality: str) -> bool:
@@ -160,9 +159,9 @@ def test_a_row_that_never_finishes_writes_exactly_the_cap_after_its_start(
     else:
         assert result.orth_tokens is None
     if writes(pathway, "phon"):
-        assert phon_rows(result) == [[(vocab.phon_bos_id,), *[(FEATURE,)] * cap]] * len(WORDS)
-        assert [len(history) for history in result.phon_probs] == [cap] * len(WORDS)
-        assert [len(history) for history in result.phon_vecs] == [cap] * len(WORDS)
+        k = phoneme_row(shared_tokenizer)
+        assert phon_rows(result) == [[vocab.phon_bos_row, *[k] * cap]] * len(WORDS)
+        assert [len(history) for history in result.phon_probs] == [1 + cap] * len(WORDS)
     else:
         assert result.phon_tokens is None
     assert steps == {m: cap if writes(pathway, m) else 0 for m in ("orth", "phon")}
@@ -194,13 +193,14 @@ def test_a_finished_row_pads_and_a_cut_row_does_not(
     # up to and including its [EOS].
     assert [len(history) for history in result.orth_probs] == [4, 7, 8]
 
-    f, p_bos = (FEATURE,), (vocab.phon_bos_id,)
-    p_eos, p_pad = (vocab.phon_eos_id,), (vocab.phon_pad_id,)
+    k, p_bos = phoneme_row(shared_tokenizer), vocab.phon_bos_row
+    p_eos, p_pad = vocab.phon_eos_row, vocab.phon_pad_row
     assert phon_rows(result) == [
-        [p_bos, f, p_eos, p_pad, p_pad, p_pad, p_pad],
-        [p_bos, f, f, f, f, p_eos, p_pad],
-        [p_bos, f, f, f, f, f, f],
+        [p_bos, k, p_eos, p_pad, p_pad, p_pad, p_pad],
+        [p_bos, k, k, k, k, p_eos, p_pad],
+        [p_bos, k, k, k, k, k, k],
     ]
+    assert [len(history) for history in result.phon_probs] == [3, 6, 7]
 
 
 def test_an_eos_on_the_last_step_the_cap_allows_is_kept_and_one_step_later_is_never_reached(
@@ -220,11 +220,11 @@ def test_an_eos_on_the_last_step_the_cap_allows_is_kept_and_one_step_later_is_ne
         [lang, bos, z, z, z, z],
         [lang, bos, z, z, z, z],
     ]
-    f = (FEATURE,)
+    k = phoneme_row(shared_tokenizer)
     assert phon_rows(result) == [
-        [(vocab.phon_bos_id,), f, f, f, (vocab.phon_eos_id,)],
-        [(vocab.phon_bos_id,), f, f, f, f],
-        [(vocab.phon_bos_id,), f, f, f, f],
+        [vocab.phon_bos_row, k, k, k, vocab.phon_eos_row],
+        [vocab.phon_bos_row, k, k, k, k],
+        [vocab.phon_bos_row, k, k, k, k],
     ]
     assert steps == {"orth": 4, "phon": 4}
 
@@ -242,7 +242,6 @@ def test_the_loop_stops_when_every_row_has_finished_however_large_the_cap(
     )
 
     assert orth_rows(result) == [[*row, z, z, vocab.orth_eos_id] for row in start.tolist()]
-    assert phon_rows(result) == [
-        [(vocab.phon_bos_id,), (FEATURE,), (FEATURE,), (vocab.phon_eos_id,)]
-    ] * len(WORDS)
+    k = phoneme_row(shared_tokenizer)
+    assert phon_rows(result) == [[vocab.phon_bos_row, k, k, vocab.phon_eos_row]] * len(WORDS)
     assert steps == {"orth": 3, "phon": 3}

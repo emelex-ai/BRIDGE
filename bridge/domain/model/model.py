@@ -5,7 +5,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from bridge.core.phonreps import load_phoneme_table, row_normalize
+from bridge.core.phonreps import PREDICTED_SPECIAL_TOKENS, load_phoneme_table, row_normalize
 from bridge.domain.datamodels import BridgeInput, GenerationOutput, ModelConfig
 from bridge.domain.datamodels.pathways import (
     MODALITIES,
@@ -47,8 +47,7 @@ class GenerationDict(TypedDict):
     orth_probs: list[list[torch.Tensor]] | None
     orth_tokens: torch.Tensor | None
     phon_probs: list[list[torch.Tensor]] | None
-    phon_vecs: list[list[torch.Tensor]] | None
-    phon_tokens: list[list[torch.Tensor]] | None
+    phon_tokens: torch.Tensor | None
 
 
 class Model(nn.Module):
@@ -96,27 +95,33 @@ class Model(nn.Module):
                 f"free; it is the feature table plus its special tokens. Build the "
                 f"VocabSpec with VocabSpec.from_tokenizer(...) rather than by hand."
             )
-        # The special-token ids index the same feature space the table defines, and
-        # generation indexes with them directly. A wrong-but-in-range id produces silently
-        # wrong output rather than an error, so check them here alongside the size.
+        # The special-token ids are rows of the table, and generation indexes with them
+        # directly. A wrong-but-in-range id produces silently wrong output rather than an
+        # error, so check them here alongside the size.
         wrong = {
-            name: (getattr(vocab, name), phoneme_table.feature_of(token))
+            name: (getattr(vocab, name), phoneme_table.row_index[token])
             for name, token in (
-                ("phon_pad_id", "[PAD]"),
-                ("phon_bos_id", "[BOS]"),
-                ("phon_eos_id", "[EOS]"),
+                ("phon_pad_row", "[PAD]"),
+                ("phon_bos_row", "[BOS]"),
+                ("phon_eos_row", "[EOS]"),
             )
-            if getattr(vocab, name) != phoneme_table.feature_of(token)
+            if getattr(vocab, name) != phoneme_table.row_index[token]
         }
         if wrong:
             detail = ", ".join(f"{n}={got} (table says {want})" for n, (got, want) in wrong.items())
             raise ValueError(
-                f"VocabSpec special-token ids disagree with phonreps.csv: {detail}. Build the "
+                f"VocabSpec special-token rows disagree with phonreps.csv: {detail}. Build the "
                 f"VocabSpec with VocabSpec.from_tokenizer(...) rather than by hand."
             )
         self.register_buffer(
             "phon_feature_matrix", row_normalize(phoneme_table.multihot), persistent=False
         )
+        # What the phonological decoder chooses among, also derived from phonreps.csv: the
+        # phonemes' features, and where each table row sits in the choice.
+        self.phonetic_features: torch.Tensor
+        self.phon_output_slot: torch.Tensor
+        self.register_buffer("phonetic_features", phoneme_table.phonetic_features, persistent=False)
+        self.register_buffer("phon_output_slot", phoneme_table.output_slot, persistent=False)
         # Recorded so a checkpoint can be compared against the table it was trained on.
         self.phon_table_fingerprint = phoneme_table.fingerprint
 
@@ -186,16 +191,21 @@ class Model(nn.Module):
             nhead=self.model_config.nhead,
             num_layers=self.model_config.num_phon_dec_layers,
         )
-        # Two classes, off and on, for every feature but [PAD], which is never predicted.
-        self.linear_phonology_decoder = nn.Linear(
-            self.model_config.d_model,
-            2 * (self.phonological_vocabulary_size - 1),
+        # Two readers of the phonological decoder's state. One scores the kinds of token: a
+        # phoneme, or one of PREDICTED_SPECIAL_TOKENS. The other scores the phonetic
+        # features. See `_phon_log_probs` and docs/decisions/0019.
+        #
+        # Built last, so no other parameter's draws from the seed depend on their shapes.
+        self.linear_phonology_kind = nn.Linear(
+            self.model_config.d_model, 1 + len(PREDICTED_SPECIAL_TOKENS)
+        )
+        self.linear_phonology_features = nn.Linear(
+            self.model_config.d_model, phoneme_table.base_dim
         )
 
         # Placed once, at the end, rather than per submodule. A submodule added later cannot
         # be forgotten here, and a forgotten one is a parameter somewhere the model does
-        # not claim to be. Buffers move too, including the non-persistent feature
-        # matrix.
+        # not claim to be. Buffers move too, including the non-persistent ones.
         self.to(target_device)
 
     @property
@@ -230,16 +240,6 @@ class Model(nn.Module):
         """
         phoneme_embeddings = self.phon_feature_matrix @ self.phonology_embedding.weight
         return F.embedding(rows, phoneme_embeddings)
-
-    def embed_phon_vectors(self, multihot: torch.Tensor) -> torch.Tensor:
-        """Embed ``(batch, seq, features)`` binary feature vectors as ``(batch, seq, d_model)``.
-
-        The generation counterpart of :meth:`embed_phon_tokens`: sampled feature vectors need
-        not correspond to any real phoneme, so no table row exists for them and the mean has
-        to be taken over the vector itself.
-        """
-        normalized = row_normalize(multihot.to(self.phonology_embedding.weight.dtype))
-        return normalized @ self.phonology_embedding.weight
 
     def forward(self, task: str, **kwargs) -> dict[str, torch.Tensor]:
         pathways: dict[str, Callable[..., dict[str, torch.Tensor]]] = {
@@ -294,16 +294,47 @@ class Model(nn.Module):
         phon_dec_input: torch.Tensor,
         phon_dec_pad_mask: torch.Tensor,
     ) -> torch.Tensor:
-        """Autoregressive phonological decode. Returns (batch, 2, seq, features) logits."""
+        """Autoregressive phonological decode. Returns the log-probability of every table
+        row at every position, ``(batch, rows, seq)``."""
         embeds = self.embed_phon_tokens(phon_dec_input)
         output = self.phonology_decoder(
             tgt=embeds,
             tgt_key_padding_mask=phon_dec_pad_mask,
             memory=memory,
         )
-        batch_size, seq_len, _ = output.shape
-        return (
-            self.linear_phonology_decoder(output).view(batch_size, seq_len, 2, -1).transpose(1, 2)
+        return self._phon_log_probs(output).transpose(1, 2)
+
+    def _phon_log_probs(self, state: torch.Tensor) -> torch.Tensor:
+        """The log-probability of every table row, ``(..., rows)``, from decoder states
+        ``(..., d_model)``.
+
+        Two choices. The kind reader chooses between "a phoneme" and each of
+        ``PREDICTED_SPECIAL_TOKENS``. The phoneme reader scores the phonetic features, and a
+        phoneme's score is the sum of the scores of the features it has, so one choice
+        among the phonemes is made through their features. A phoneme's probability is the
+        product of the two. A row that is never a label has none.
+        """
+        kind = F.log_softmax(self.linear_phonology_kind(state), dim=-1)
+        phoneme = F.log_softmax(
+            self.linear_phonology_features(state) @ self.phonetic_features.T, dim=-1
+        )
+        never = kind.new_full((*kind.shape[:-1], 1), float("-inf"))
+        slots = torch.cat((kind[..., :1] + phoneme, kind[..., 1:], never), dim=-1)
+        return slots.index_select(-1, self.phon_output_slot)
+
+    def choose_phon_rows(self, log_probs: torch.Tensor) -> torch.Tensor:
+        """The row the decoder writes at each position, ``(...)``, from the log-probability
+        of every row, ``(..., rows)``.
+
+        The most probable kind, and if that is a phoneme, the most probable phoneme. Not
+        the single most probable row: that ends a word whenever no one phoneme outweighs
+        ``[EOS]``, however sure the decoder is that a phoneme comes next.
+        """
+        is_phoneme = self.phon_output_slot < self.phonetic_features.shape[0]
+        phonemes = log_probs.masked_fill(~is_phoneme, float("-inf"))
+        special = log_probs.masked_fill(is_phoneme, float("-inf")).max(dim=-1)
+        return torch.where(
+            phonemes.logsumexp(dim=-1) >= special.values, phonemes.argmax(dim=-1), special.indices
         )
 
     def embed_o(
@@ -435,51 +466,6 @@ class Model(nn.Module):
             return last_token_probs.argmax(dim=1, keepdim=True)
         return torch.multinomial(last_token_probs, num_samples=1)
 
-    def phono_sample(
-        self, last_token_probs: torch.Tensor, deterministic: bool
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """
-        Samples phonological features from the model's output distribution.
-
-        Args:
-            last_token_probs: (B, 2, num_features) distribution for each phonological
-                feature (num_features includes BOS, EOS, UNK and SPC). Index 0 of the
-                middle dimension is the probability the feature is OFF, index 1 that it
-                is ON. So ``[0.6, 0.4]`` means the feature is most likely off.
-            deterministic: Whether to sample greedily (> 0.5 => ON) or via Bernoulli.
-
-        Returns:
-            feature_presence: A (B, num_predicted) binary tensor (0 or 1), exactly as
-                sampled, so an all-off row stays all-off. This is what ``phon_vecs``
-                records.
-            embedding_input: A (B, phon_vocab_size) binary tensor: ``feature_presence``
-                widened by one column and, for all-off rows only, [PAD] switched on. This
-                is what gets embedded and what ``phon_tokens`` is decoded from.
-
-        The two differ deliberately: an
-        all-off vector is *reported* as all-off but *decodes* to [PAD]. Collapsing them
-        into one tensor would silently change generation output.
-
-        [PAD] is never predicted (the decoder emits ``phon_vocab_size - 1`` features),
-        so the embedding input is one column wider than the sampled presence.
-        """
-        if deterministic:
-            feature_presence = (last_token_probs[:, 1, :] > 0.5).long()
-        else:
-            feature_presence = torch.bernoulli(last_token_probs[:, 1, :]).long()
-
-        batch_size, num_predicted = feature_presence.shape
-        embedding_input = feature_presence.new_zeros(
-            (batch_size, self.phonological_vocabulary_size)
-        )
-        embedding_input[:, :num_predicted] = feature_presence
-        # A vector with every feature OFF decodes to [PAD]
-        all_off = feature_presence.sum(1) == 0
-        embedding_input[all_off, self.model_config.vocab.phon_pad_id] = 1
-
-        return feature_presence, embedding_input
-
-    @torch.no_grad()
     def orthography_decoder_loop(
         self,
         generated_orth_tokens: torch.Tensor,
@@ -487,217 +473,137 @@ class Model(nn.Module):
         max_new_tokens: int,
         deterministic: bool,
     ) -> tuple[list[list[torch.Tensor]], torch.Tensor]:
-        """
-        The orthographic twin of :meth:`phonology_decoder_loop`: the batch stays dense
-        inside the loop and the ragged ``orth_probs`` lists are cut once at the end.
+        """Write orthography from ``generated_orth_tokens``, the ``(batch, 2)``
+        ``[LANG, BOS]`` start of every row. See :meth:`_decoder_loop`."""
 
-        A row stops at ``[EOS]`` or after ``max_new_tokens`` tokens, whichever comes first.
-        One that reaches the cap ends without ``[EOS]``, which is how a caller sees that
-        it was cut.
+        def write(state: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            probs = torch.softmax(self.linear_orthography_decoder(state), dim=1)
+            return probs, self.ortho_sample(probs, deterministic).squeeze(-1)
 
-        Args:
-            generated_orth_tokens: (batch_size, 2) The ``[LANG, BOS]`` start of every row
-            prompt_encoding: (batch_size, d_embedding, d_model) Encoder context
-            max_new_tokens: The most tokens to write after the start
-            deterministic: Whether to use greedy (True) or stochastic (False) sampling
+        vocab = self.model_config.vocab
+        return self._decoder_loop(
+            generated_orth_tokens,
+            prompt_encoding,
+            max_new_tokens,
+            embed=self.embed_orth_tokens,
+            decoder=self.orthography_decoder,
+            write=write,
+            eos_id=vocab.orth_eos_id,
+            pad_id=vocab.orth_pad_id,
+        )
 
-        Returns:
-            A tuple of:
-                - orth_probs: List of size batch_size, each containing probability distributions
-                            for each generation step for that sequence
-                - orth_tokens: (batch_size, seq_len) Tensor of generated token sequences,
-                            the start included
+    def phonology_decoder_loop(
+        self,
+        generated_phon_tokens: torch.Tensor,
+        prompt_encoding: torch.Tensor,
+        max_new_tokens: int,
+        deterministic: bool,
+    ) -> tuple[list[list[torch.Tensor]], torch.Tensor]:
+        """Write phonology from ``generated_phon_tokens``, the ``(batch, 1)`` ``[BOS]`` row
+        id every row starts from. See :meth:`_decoder_loop`."""
+
+        def write(state: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            log_probs = self._phon_log_probs(state)
+            probs = log_probs.exp()
+            if deterministic:
+                return probs, self.choose_phon_rows(log_probs)
+            return probs, torch.multinomial(probs, num_samples=1).squeeze(-1)
+
+        vocab = self.model_config.vocab
+        return self._decoder_loop(
+            generated_phon_tokens,
+            prompt_encoding,
+            max_new_tokens,
+            embed=self.embed_phon_tokens,
+            decoder=self.phonology_decoder,
+            write=write,
+            eos_id=vocab.phon_eos_row,
+            pad_id=vocab.phon_pad_row,
+        )
+
+    @torch.no_grad()
+    def _decoder_loop(
+        self,
+        tokens: torch.Tensor,
+        prompt_encoding: torch.Tensor,
+        max_new_tokens: int,
+        *,
+        embed: Callable[[torch.Tensor], torch.Tensor],
+        decoder: Decoder,
+        write: Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor]],
+        eos_id: int,
+        pad_id: int,
+    ) -> tuple[list[list[torch.Tensor]], torch.Tensor]:
+        """Write one modality a token at a time, from ``tokens``, the ``(batch, start)`` ids
+        every row starts from.
+
+        ``write`` turns the decoder's state at the last position, ``(batch, d_model)``, into
+        a distribution over the modality's ids, ``(batch, ids)``, and the id each row
+        writes, ``(batch,)``.
+
+        The batch stays dense inside the loop and the ragged probability lists are cut once
+        at the end. A row stops at ``[EOS]`` or after ``max_new_tokens`` tokens, whichever
+        comes first. One that reaches the cap ends without ``[EOS]``, which is how a caller
+        sees that it was cut.
+
+        Returns the probabilities, one list for each row holding one distribution for each
+        position the row kept, and the ``(batch, sequence)`` ids. Both include the start.
         """
         batch_size = prompt_encoding.size(0)
-        eos_id = self.model_config.vocab.orth_eos_id
-        prefix_len = generated_orth_tokens.shape[1]
-
-        # One placeholder distribution per seeded position, each certain of the token that
-        # was seeded there, so the count follows the [LANG, BOS] start. Built from the
-        # tokens themselves, so the probability history cannot drift from the token history.
-        seed_probs = torch.zeros(
-            (batch_size, prefix_len, self.orthographic_vocabulary_size),
-            device=self.device,
-        )
-        seed_probs.scatter_(2, generated_orth_tokens.unsqueeze(-1), 1.0)
+        start = tokens
 
         step_probs: list[torch.Tensor] = []
         # A sequence stops collecting probabilities once it emits EOS, so the per-item
-        # histories really are ragged. `sequence_finished` only ever flips on, so the rows
-        # an item keeps are a prefix and this count is enough to split them back out.
+        # histories really are ragged. `finished` only ever flips on, so the rows an item
+        # keeps are a prefix and this count is enough to split them back out.
         kept = torch.zeros(batch_size, dtype=torch.long, device=self.device)
-        sequence_finished = torch.zeros(batch_size, dtype=torch.bool, device=self.device)
-        # What a finished row emits. Loop invariant, so built once rather than per step.
-        orth_pad = torch.full(
-            (batch_size, 1),
-            self.model_config.vocab.orth_pad_id,
-            dtype=torch.long,
-            device=self.device,
-        )
+        finished = torch.zeros(batch_size, dtype=torch.bool, device=self.device)
 
         for _step in range(max_new_tokens):
-            # `sequence_finished` already holds what rescanning the whole generated history
-            # for EOS would find, at one reduction instead of O(batch x length) per step.
-            if bool(sequence_finished.all()):
+            # `finished` already holds what rescanning the whole generated history for EOS
+            # would find, at one reduction instead of O(batch x length) per step.
+            if bool(finished.all()):
                 break
 
             # The whole prefix is decoded each step, the start and every token since, so
-            # each token keeps the position it will have in the finished sequence.
-            orth_output = self.orthography_decoder(
-                self.embed_orth_tokens(generated_orth_tokens), memory=prompt_encoding
-            )
-
-            # Only the last position is sampled, so project only that one: over a run the
+            # each token keeps the position it will have in the finished sequence. Only
+            # the last position is written, so only that one is read: over a run the
             # full-prefix form does O(L^2) head work for O(L) usable rows.
-            last_token_logits = self.linear_orthography_decoder(orth_output[:, -1])
-            last_token_probs = torch.softmax(last_token_logits, dim=1)
+            probs, written = write(decoder(embed(tokens), memory=prompt_encoding)[:, -1])
 
-            step_probs.append(last_token_probs)
-            kept += (~sequence_finished).long()
-
-            new_orthography_tokens = self.ortho_sample(last_token_probs, deterministic)
+            step_probs.append(probs)
+            kept += (~finished).long()
 
             # A row that has already emitted [EOS] emits [PAD] from here on. The batch is
             # dense, so the loop cannot stop for one row while others are still going, and
-            # whatever a finished row samples is not part of what it generated. Suppressing
+            # whatever a finished row writes is not part of what it generated. Suppressing
             # it is what lets `decode` produce the right string without being changed.
             #
-            # This makes everything AFTER a terminator padding. It does not make [PAD] mean
-            # "the word ended": [PAD] is an ordinary token the model can sample mid-word, and
-            # does, at a rate that depends on the model rather than being rare. Two sweeps
-            # measured 23 occurrences across 40 configurations and 81% of terminated rows at
-            # another configuration, identically with and without this guard. A consumer
-            # looking for where a row's content ends looks for the first [EOS].
+            # This makes everything AFTER a terminator padding. In orthography it does not
+            # make [PAD] mean "the word ended": there [PAD] is an ordinary token the model
+            # can sample mid-word, and does, at a rate that depends on the model rather
+            # than being rare. Two sweeps measured 23 occurrences across 40 configurations
+            # and 81% of terminated rows at another configuration, identically with and
+            # without this guard. A consumer looking for where a row's content ends looks
+            # for the first [EOS].
             #
-            # Applied BEFORE `sequence_finished` is updated below, so the [EOS] that
-            # terminated a row is itself kept and only what follows it becomes padding.
-            new_orthography_tokens = torch.where(
-                sequence_finished.unsqueeze(-1), orth_pad, new_orthography_tokens
-            )
-
-            generated_orth_tokens = torch.cat(
-                (generated_orth_tokens, new_orthography_tokens), dim=-1
-            )
-
-            sequence_finished = sequence_finished | (new_orthography_tokens == eos_id).squeeze(-1)
+            # Applied BEFORE `finished` is updated below, so the [EOS] that terminated a
+            # row is itself kept and only what follows it becomes padding.
+            written = written.masked_fill(finished, pad_id)
+            tokens = torch.cat((tokens, written.unsqueeze(-1)), dim=-1)
+            finished = finished | (written == eos_id)
 
         if not step_probs:  # empty batch: every sequence is vacuously finished at step 0
-            return [], generated_orth_tokens
+            return [], tokens
 
         # Split the batched history back into ragged per-item lists, with a single device
         # sync for the whole call rather than one per item per step.
         probs = torch.stack(step_probs, dim=1)
-        orth_probs = [[*seed_probs[b], *probs[b, :n]] for b, n in enumerate(kept.tolist())]
-
-        return orth_probs, generated_orth_tokens
-
-    @torch.no_grad()
-    def phonology_decoder_loop(
-        self,
-        generated_phon_multihot: torch.Tensor,
-        prompt_encoding: torch.Tensor,
-        max_new_tokens: int,
-        deterministic: bool,
-    ) -> tuple[list[list[torch.Tensor]], list[list[torch.Tensor]], list[list[torch.Tensor]]]:
-        """Autoregressive generation of phonological features.
-
-        The batch stays dense inside the loop; the ragged ``list[list[Tensor]]`` shapes
-        :class:`GenerationOutput` requires are cut once at the end. Each step embeds only
-        the position it just generated, so the embedding work is linear in sequence length.
-
-        The loop ends when every row has emitted ``[EOS]`` or after ``max_new_tokens``
-        positions, whichever comes first. A row that reaches the cap ends without
-        ``[EOS]``, which is how a caller sees that it was cut.
-
-        Args:
-            generated_phon_multihot: (batch, 1, phon_vocab_size) the ``[BOS]`` feature
-                vector that starts every row
-            prompt_encoding: Encoder context, (batch_size, d_embedding, d_model)
-            max_new_tokens: The most positions to write after the start
-            deterministic: Sampling strategy flag
-        """
-        batch_size = prompt_encoding.size(0)
-        phon_eos_id = self.model_config.vocab.phon_eos_id
-        generated_phon_embeddings = self.embed_phon_vectors(generated_phon_multihot)
-
-        step_probs: list[torch.Tensor] = []
-        step_vecs: list[torch.Tensor] = []
-        step_multihot: list[torch.Tensor] = []
-        finished = torch.zeros(batch_size, dtype=torch.bool, device=self.device)
-        # The [PAD] one-hot a finished row contributes. Loop invariant, so built once.
-        phon_pad = torch.zeros(
-            (batch_size, self.phonological_vocabulary_size),
-            dtype=torch.long,
-            device=self.device,
-        )
-        phon_pad[:, self.model_config.vocab.phon_pad_id] = 1
-
-        for _step in range(max_new_tokens):
-            # The whole prefix is decoded each step, as in the orthographic loop.
-            phon_output = self.phonology_decoder(generated_phon_embeddings, memory=prompt_encoding)
-
-            # Only the last position is sampled; the width is spelled out rather than
-            # inferred with -1, which is ambiguous for an empty batch.
-            last_token_logits = self.linear_phonology_decoder(phon_output[:, -1]).view(
-                batch_size, 2, self.phonological_vocabulary_size - 1
-            )
-            last_token_probs = torch.softmax(last_token_logits, dim=1)
-
-            new_vectors, embedding_input = self.phono_sample(last_token_probs, deterministic)
-
-            # The orthographic loop's guard, in feature space. A finished row contributes the
-            # [PAD] one-hot from here on, which is the encoding `phono_sample` already gives an
-            # all-off vector rather than a second way of saying "nothing here". Applied before
-            # `finished` is updated, so the terminating [EOS] survives.
-            #
-            # `new_vectors` is deliberately not masked, and the reason is sharper than
-            # "it is the raw output". A suppressed position and a genuinely all-off one are
-            # both exactly [PAD] in `phon_tokens`, indistinguishable; `phon_vecs` is the only
-            # place the difference survives. Masking it would erase that.
-            #
-            # Note what this does NOT claim. `phon_vecs` and `phon_probs` are unmasked but
-            # they are not unchanged: suppressing a finished row's contribution changes what
-            # the decoder reads back for that row, so its values from two steps past its
-            # [EOS] onward differ from what an unsuppressed run produced. Measured at 293 of
-            # 293 such elements. Those positions are discarded either way, so the change is
-            # acceptable, but "records what the model would otherwise have produced" would be
-            # false and is not what is being asserted here.
-            embedding_input = torch.where(finished.unsqueeze(-1), phon_pad, embedding_input)
-
-            step_probs.append(last_token_probs[:, 1])  # Probability of feature being ON
-            step_vecs.append(new_vectors)
-            step_multihot.append(embedding_input)
-
-            # One reduction per step against a running flag, not a rescan of the history.
-            finished |= embedding_input[:, phon_eos_id].bool()
-            if bool(finished.all()):
-                break
-
-            # Embed only the position just generated and append it. Placed after the break
-            # so the final, never-read embedding is skipped.
-            generated_phon_embeddings = torch.cat(
-                (generated_phon_embeddings, self.embed_phon_vectors(embedding_input.unsqueeze(1))),
-                dim=1,
-            )
-
-        # Repack into the ragged per-batch-item shapes GenerationOutput expects. Every item
-        # ran for the same number of steps, so this is a pure transpose.
-        phon_probs = [list(item) for item in torch.stack(step_probs, dim=1)]
-        phon_vecs = [list(item) for item in torch.stack(step_vecs, dim=1)]
-        generated_phon_multihot = torch.cat(
-            (generated_phon_multihot, torch.stack(step_multihot, dim=1)), dim=1
-        )
-        # One nonzero over the flattened buffer, then split by per-position feature count.
-        # Calling nonzero per position instead costs a device sync apiece, which at
-        # batch x length is more round trips than the whole loop above makes.
-        flat = generated_phon_multihot.flatten(0, 1)
-        active = torch.split(flat.nonzero()[:, 1], flat.sum(1).tolist())
-        seq_len = generated_phon_multihot.shape[1]
-        phon_tokens = [
-            list(active[start : start + seq_len]) for start in range(0, len(active), seq_len)
-        ]
-
-        return phon_probs, phon_vecs, phon_tokens
+        # One placeholder distribution per position of the start, each certain of the token
+        # there. Built from the tokens themselves, so the probability history cannot drift
+        # from the token history.
+        start_probs = F.one_hot(start, probs.shape[-1]).to(probs.dtype)
+        return [[*start_probs[b], *probs[b, :n]] for b, n in enumerate(kept.tolist())], tokens
 
     def _generate(
         self,
@@ -764,27 +670,19 @@ class Model(nn.Module):
                 "orth_probs": None,
                 "orth_tokens": None,
                 "phon_probs": None,
-                "phon_vecs": None,
                 "phon_tokens": None,
             }
 
             if pathway in WRITES_PHON:
-                # Generation works in feature space, not phoneme-row space: the decoder
-                # samples features independently, so a generated vector need not be any
-                # real phoneme.
-                generated_phon_multihot = torch.zeros(
-                    (batch_size, 1, self.phonological_vocabulary_size),
+                phon_start = torch.full(
+                    (batch_size, 1),
+                    self.model_config.vocab.phon_bos_row,
                     dtype=torch.long,
                     device=self.device,
                 )
-                generated_phon_multihot[:, 0, self.model_config.vocab.phon_bos_id] = 1
-
-                phon_probs, phon_vecs, phon_tokens = self.phonology_decoder_loop(
-                    generated_phon_multihot, global_encoding, max_new_tokens, deterministic
+                output["phon_probs"], output["phon_tokens"] = self.phonology_decoder_loop(
+                    phon_start, global_encoding, max_new_tokens, deterministic
                 )
-                output["phon_probs"] = phon_probs
-                output["phon_vecs"] = phon_vecs
-                output["phon_tokens"] = phon_tokens
 
             if pathway in WRITES_ORTH:
                 assert orth_start is not None
@@ -838,8 +736,7 @@ class Model(nn.Module):
                 never ends runs every row to the cap.
 
                 Telling a cut row: an orthographic row is finished when it holds
-                ``orth_eos_id``. A phonological row is finished when ``phon_eos_id`` is
-                among the features of one of its positions, alone or beside others. A
+                ``orth_eos_id``, and a phonological row when it holds ``phon_eos_row``. A
                 cut row can decode to the same string as a finished shorter one, so the
                 test is on the ids.
             orth_start: The ``(batch, 2)`` ``[LANG, BOS]`` rows the orthographic decoder

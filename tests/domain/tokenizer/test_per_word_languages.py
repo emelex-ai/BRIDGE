@@ -156,8 +156,7 @@ def test_every_pattern_matches_the_reference_layout_and_lexicon(tok, text, langu
     assert names(tok, target.orth.ids[0]) == layout[:-1]
     assert names(tok, target.orth.labels[0]) == layout[1:]
     assert target.phon.ids[0].tolist() == phonemes[:-1]
-    table = tok.phoneme_tokenizer.phoneme_table
-    assert torch.equal(target.phon.labels[0], table.multihot[phonemes[1:]][:, :-1].long())
+    assert target.phon.labels[0].tolist() == phonemes[1:]
 
 
 def test_a_spanish_phrase_gets_spanish_phonemes(tok):
