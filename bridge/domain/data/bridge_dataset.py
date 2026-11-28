@@ -33,8 +33,9 @@ class CSVReader(Protocol):
 class Example(NamedTuple):
     """One row of a dataset: what the model reads and what it is taught to write.
 
-    Each side is a string and one language code per word of it. One value holds all four
-    fields, so nothing that reorders the rows can separate them.
+    Each side is a string and one language code per word of it, a code keeping the
+    pronunciation number its cell gave it (``EN:2``). One value holds all four fields, so
+    nothing that reorders the rows can separate them.
     """
 
     input: str
@@ -55,12 +56,14 @@ class BridgeDataset:
     ``language``         the language of each input word: one code for the whole row
                          (``EN``) or one code per word (``EN EN ES``). A pkl file may hold
                          a list or tuple of codes. Without the column, every word is
-                         English.
+                         English. A word's code may carry a pronunciation number
+                         (``EN EN:2 EN``): which of the pronunciations its lexicon lists
+                         phonology uses, counted from 1.
     ``target_raw``       the target. Required.
     ``target_language``  the same for the target. Without the column, a row whose
                          ``language`` is one code gives its target that code. A row
-                         whose ``language`` is per word does not: its codes belong to the
-                         input's words.
+                         whose ``language`` is per word, or carries a pronunciation
+                         number, does not: its codes belong to the input's words.
 
     ``self.examples`` holds one :class:`Example` per row. Rows are read by position, an
     ``int`` or a ``slice``: a string does not identify a row, since one spelling can
@@ -164,8 +167,9 @@ class BridgeDataset:
         Both required columns are checked first, then all four cells of every row, so
         a missing column, a blank or missing cell, ``--``, an unsupported code or a
         code count that does not match the row's words raises here, naming the row,
-        before anything trains on it. Pronunciations are not checked: a row holding a
-        word its lexicon lacks loads, and raises when it is read.
+        before anything trains on it. So does a pronunciation number in the wrong form.
+        Pronunciations are not checked: a row holding a word its lexicon lacks, or a
+        number past the pronunciations its word has, loads, and raises when it is read.
         """
         if "word_raw" not in df.columns:
             raise KeyError(f"The dataset has no 'word_raw' column. It has {list(df.columns)}")
@@ -195,6 +199,12 @@ class BridgeDataset:
             languages = self._languages(row, text, "language", cell)
             if target_cells is not None:
                 target_cell = target_cells[row]
+            elif any(":" in code for code in languages):
+                raise ValueError(
+                    f"Row {row} ({text!r}, language {cell!r}): a pronunciation number is "
+                    f"about a word of the input, so it says nothing about the target "
+                    f"{target!r}. Add a 'target_language' column."
+                )
             elif len(cell.split() if isinstance(cell, str) else cell) == 1:
                 target_cell = cell  # one code is the row's language, whatever its words
             else:
@@ -209,8 +219,8 @@ class BridgeDataset:
 
     @staticmethod
     def _languages(row: int, text: str, column: str, cell: RowLanguages) -> tuple[str, ...]:
-        """One code per word of ``text`` from its language cell, or a ``ValueError`` naming
-        the row."""
+        """One code per word of ``text`` from its language cell, each with the
+        pronunciation number the cell gave it, or a ``ValueError`` naming the row."""
         try:
             languages = per_word_languages(text, cell)
             if UNSPECIFIED in languages:
@@ -225,7 +235,8 @@ class BridgeDataset:
     def __getitem__(self, idx: int | slice) -> BridgeBatch:
         """Encode the example at ``idx``, or those of a slice, each side in its stored
         languages. A slice that selects no rows raises ``IndexError``, and a row holding
-        a word with no pronunciation raises ``RuntimeError`` naming the row."""
+        a word with no pronunciation raises ``RuntimeError`` naming the row. A pronunciation
+        number past those its word has raises the tokenizer's ``ValueError``."""
         if isinstance(idx, int):
             if idx < 0 or idx >= len(self.examples):
                 raise IndexError(f"Index {idx} out of range [0, {len(self.examples)})")

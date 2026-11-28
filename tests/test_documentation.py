@@ -583,3 +583,38 @@ def test_the_readme_dependency_claim_matches_pyproject(readme):
     sentence = flat(readme).split("Dependencies are ")[1].split(".")[0]
     claimed = {w.strip().lower() for w in re.split(r",|\band\b", sentence) if w.strip()}
     assert claimed == names, f"README claims {sorted(claimed)}, pyproject declares {sorted(names)}"
+
+
+def test_the_pronunciation_number_examples_and_counts_match_the_lexicons(architecture, readme):
+    """Oracle: the lexicon files, and the live tokenizer for the two rows the map lays out.
+
+    The map and the README each say how many keys list more than one pronunciation. A
+    pronunciation number counts in the order a lexicon lists them, so the map's two
+    example rows are encoded with the codes the map gives and compared token for token.
+    """
+    import json
+
+    lexicons = ROOT / "bridge" / "core" / "pronunciation_lexicons"
+    english = json.loads((lexicons / "en.json").read_text())
+    spanish = json.loads((lexicons / "es.json").read_text())
+    several = sum(len(listed) > 1 for listed in english.values())
+    assert not any(len(listed) > 1 for listed in spanish.values())
+    claim = f"{several} of the {len(english)} English"
+    assert (
+        f"{claim} keys list more than one pronunciation, and none of the {len(spanish)} "
+        "Spanish keys does"
+    ) in flat(architecture), f"the lexicons hold: {claim} keys with several, none in Spanish"
+    assert (
+        f"{claim} spellings list more than one pronunciation, and no Spanish spelling does"
+    ) in flat(readme), f"the lexicons hold: {claim} spellings with several, none in Spanish"
+
+    section = architecture.split("**A word's code may carry a pronunciation number.**")[1]
+    examples = re.findall(r"^(\w[\w ]*?) {2,}((?:EN\S* ?)+)\n(\[EN\] .*)$", section, re.M)
+    assert len(examples) == 2, f"the map parsed to {len(examples)} example rows; the test is wrong"
+    assert any(":" in codes for _, codes, _ in examples), "no example row carries a number"
+    tok = BridgeTokenizer()
+    names = list(tok.phoneme_tokenizer.phoneme_table.row_index)
+    for text, codes, shown in examples:
+        ids = tok.encode_input([text], [codes.strip()]).phon.ids[0].tolist()
+        live = " ".join(names[i] for i in ids)
+        assert shown.strip() == live, f"the map shows {text!r} ({codes.strip()}) as {shown}"

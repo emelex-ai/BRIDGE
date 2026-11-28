@@ -280,6 +280,42 @@ the word is gato        EN EN EN ES
 
 An input in one language is therefore laid out as `[LANG, BOS, …chars, EOS, PAD, …]`, and the same with phonemes. A call with no `languages` leaves every row unspecified: the `"--"` token, and English pronunciations.
 
+### Choosing a pronunciation
+
+A lexicon can list several pronunciations for one spelling. Phonology uses the first unless a word's code carries a pronunciation number: `EN:2` is the second one the English lexicon lists for that word, counted from 1. It is like the numbered senses of a dictionary entry: one spelling, and a number that says which is meant.
+
+```python
+from bridge import BridgeTokenizer
+
+tok = BridgeTokenizer()
+
+# A bare code is the first pronunciation listed: the "read" of "i read it yesterday".
+past = tok.encode_input(["i read every day"], ["EN EN EN EN"])
+tok.phoneme_tokenizer.decode(past.phon.ids.tolist())
+# [['AY1', '[SPC]', 'R', 'EH1', 'D', '[SPC]', 'EH1', 'V', 'ER0', 'IY0', '[SPC]', 'D', 'EY1']]
+
+# EN:2 on the second word is the second pronunciation of "read".
+present = tok.encode_input(["i read every day"], ["EN EN:2 EN EN"])
+tok.phoneme_tokenizer.decode(present.phon.ids.tolist())
+# [['AY1', '[SPC]', 'R', 'IY1', 'D', '[SPC]', 'EH1', 'V', 'ER0', 'IY0', '[SPC]', 'D', 'EY1']]
+
+# The number is not part of the language, and orthography does not read it.
+bool((past.orth.ids == present.orth.ids).all())
+# True
+tok.decode_with_languages(present.orth.ids.tolist())
+# [('i read every day', ['EN', 'EN', 'EN', 'EN'])]
+```
+
+| point | rule |
+|---|---|
+| Where it goes | On the code of one word: in a string of codes, a list or a tuple, or a dataset's language cells |
+| The form | A positive whole number in plain digits. `EN:0`, `EN:x`, `EN:01`, `:2` and `--:2` each raise `ValueError` |
+| One code for a whole row | May carry a number only when the row is one word. So `orth_start` and `phon_start` take bare codes only |
+| A number too high | `ValueError`, naming the word, the language, the number and how many the lexicon lists |
+| A word the lexicon lacks | No phonology, as without a number |
+
+Nothing chooses the number for you. Which pronunciation a word has in its sentence is yours to supply, and the first one listed is only the first, not the commonest. 9242 of the 123472 English spellings list more than one pronunciation, and no Spanish spelling does. See [decision 0021](docs/decisions/0021-a-language-code-may-carry-a-pronunciation-number.md).
+
 ### Characters
 
 The orthographic vocabulary holds 125 entries. Each keeps its id for good, because an id is a row of every checkpoint's orthographic embedding. New characters are added at the end.
@@ -326,28 +362,29 @@ chars.decode(chars.encode_input(["garçon"]).ids.tolist())
 
 ### Dataset files
 
-A `BridgeDataset` file holds four columns: the input, its languages, the target, and its languages. A language cell is one code for the whole string, or one code per word, separated by spaces.
+A `BridgeDataset` file holds four columns: the input, its languages, the target, and its languages. A language cell is one code for the whole string, or one code per word, separated by spaces. A word's code may carry a pronunciation number, as in `EN EN:2 EN EN`.
 
 ```csv
 word_raw,language,target_raw,target_language
 cat,EN,cat,EN
 gato,ES,gato,ES
 the word is gato,EN EN EN ES,the word is gato,EN EN EN ES
+i read every day,EN EN:2 EN EN,i read every day,EN EN:2 EN EN
 the cat,EN,el gato,ES
 ```
 
-The first three rows are repetition: the target is the input. The last row reads English and is taught to write Spanish.
+The first four rows are repetition: the target is the input. The fourth says which "read" it means, on both sides. The last row reads English and is taught to write Spanish.
 
 | column | holds | when the column is missing |
 |---|---|---|
 | `word_raw` | the input | the load raises |
 | `language` | the input's languages | every word is English |
 | `target_raw` | the target | the load raises, and the message names the fix: for repetition, copy `word_raw` |
-| `target_language` | the target's languages | a row whose `language` is one code gives its target that code; a row whose `language` is per word raises, naming the row |
+| `target_language` | the target's languages | a row whose `language` is one bare code gives its target that code; a row whose `language` is per word, or carries a pronunciation number, raises, naming the row |
 
 The pkl format is columnar, `{"word_raw": [...], "language": [...], "target_raw": [...], "target_language": [...]}`, and a language cell may also be a list or tuple of codes.
 
-A bad language cell, on either side, raises when the file loads, naming the row: a blank cell, `--`, an unsupported code, or a code count that is neither one nor the string's word count. A blank `word_raw` or `target_raw` cell raises too. A comma between codes stops the load of a csv on disk too. Pronunciations are not checked at load. A word with no pronunciation in its language, in the input or in the target, raises when its row is read.
+A bad language cell, on either side, raises when the file loads, naming the row: a blank cell, `--`, an unsupported code, a code count that is neither one nor the string's word count, or a pronunciation number in the wrong form. A blank `word_raw` or `target_raw` cell raises too. A comma between codes stops the load of a csv on disk too. Pronunciations are not checked at load. A word with no pronunciation in its language, in the input or in the target, raises when its row is read. So does a pronunciation number past those its word has, and that message names the word, not the row.
 
 `dataset[i]` takes an `int` or a `slice` and returns a `BridgeBatch`.
 
