@@ -95,7 +95,7 @@ class CharacterTokenizer:
         bos = self.char_2_idx["[BOS]"]
         return [
             [self.char_2_idx[word_langs[0]], bos, *self._body(text, word_langs)]
-            for text, word_langs in read_rows(texts, languages)
+            for text, word_langs, _ in read_rows(texts, languages)
         ]
 
     def _padded(self, rows: list[list[int]]) -> tuple[torch.Tensor, torch.Tensor]:

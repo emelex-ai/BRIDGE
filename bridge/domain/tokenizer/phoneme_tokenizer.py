@@ -138,15 +138,20 @@ class PhonemeTokenizer:
 
         return vocab
 
-    def _get_phrase_phonemes(self, phrase: str, word_langs: tuple[str, ...]) -> list | None:
+    def _get_phrase_phonemes(
+        self, phrase: str, word_langs: tuple[str, ...], numbers: tuple[int, ...]
+    ) -> list | None:
         """The phonemes of a row, each word looked up in its own language's lexicon.
 
-        Words are joined by ``[SPC]``, and each contributes its first pronunciation
-        variant. A word whose language differs from the previous word's has that language's
-        token before its first phoneme, so after the ``[SPC]``. ``None`` if a word is missing
+        Words are joined by ``[SPC]``, and word ``i`` contributes pronunciation
+        ``numbers[i]`` of those its lexicon lists, counted from 1. A word whose language
+        differs from the previous word's has that language's token before its first
+        phoneme, so after the ``[SPC]``. ``None`` if a word is missing
         from its language's lexicon, whichever other lexicons hold it: a word tagged with
         one language is never pronounced in another. An unspecified language reads the
         English lexicon.
+
+        Raises ``ValueError`` for a number past the pronunciations a word has.
         """
         result: list = []
         for i, word in enumerate(split_words(phrase)):
@@ -155,11 +160,16 @@ class PhonemeTokenizer:
             if lexicon not in entry:
                 logger.debug(f"No {lexicon} pronunciation for '{word.group()}'")
                 return None
+            if numbers[i] > len(entry[lexicon]):
+                raise ValueError(
+                    f"Pronunciation {numbers[i]} of {word.group()!r} in {word_langs[i]} was "
+                    f"asked for, and the lexicon lists {len(entry[lexicon])}"
+                )
             if i:
                 result.append("[SPC]")
                 if word_langs[i] != word_langs[i - 1]:
                     result.append(f"[{word_langs[i]}]")
-            result.extend(entry[lexicon][0])
+            result.extend(entry[lexicon][numbers[i] - 1])
         return result
 
     def encode_input(self, texts: list[str], languages: Languages = None) -> Tokens | None:
@@ -180,8 +190,14 @@ class PhonemeTokenizer:
         entry per row, in the forms
         :func:`~bridge.domain.tokenizer.languages.per_row_languages` accepts. Each word is
         looked up by its position in the row, so one spelling can be English in one place
-        and Spanish in another. Returns ``None`` if any word is missing from its
-        language's pronunciation lexicon.
+        and Spanish in another. A word's code may carry a pronunciation number, counted
+        from 1 in the order its lexicon lists them, and a bare code means 1::
+
+            i read every day        EN EN:2 EN EN       "read" is R IY1 D, not R EH1 D
+
+        Returns ``None`` if any word is missing from its language's pronunciation lexicon.
+        Raises ``ValueError`` for a number past the pronunciations the lexicon lists for
+        its word.
         """
         rows = self._rows(texts, languages)
         if rows is None:
@@ -212,12 +228,12 @@ class PhonemeTokenizer:
         has no pronunciation in its language.
 
         Every row's languages are resolved before any word is looked up, so an argument
-        error raises whatever the lexicon holds.
+        error in them raises whatever the lexicon holds.
         """
         table = self.phoneme_table
         rows = []
-        for text, word_langs in read_rows(texts, languages):
-            phonemes = self._get_phrase_phonemes(text, word_langs)
+        for text, word_langs, numbers in read_rows(texts, languages):
+            phonemes = self._get_phrase_phonemes(text, word_langs, numbers)
             if phonemes is None:
                 return None
             rows.append(

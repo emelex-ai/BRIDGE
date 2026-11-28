@@ -185,6 +185,45 @@ language tokens and is required, so both pairs are always reported. Phonology re
 same two pairs, and reads its language tokens from the phoneme table. See
 `docs/decisions/0015`.
 
+**A word's code may carry a pronunciation number.** A lexicon (the file that maps each
+spelling of one language to its phonemes) can list several pronunciations for one
+spelling. `EN:2` asks for the second one the English lexicon lists for that word.
+
+Think of a dictionary entry with numbered senses. The headword is spelt one way, and the
+number says which sense is meant.
+
+```
+i read it yesterday     EN EN EN EN
+[EN] [BOS] AY1 [SPC] R EH1 D [SPC] IH1 T [SPC] Y EH1 S T ER0 D EY2 [EOS]
+
+i read every day        EN EN:2 EN EN
+[EN] [BOS] AY1 [SPC] R IY1 D [SPC] EH1 V ER0 IY0 [SPC] D EY1 [EOS]
+```
+
+| point | rule |
+|---|---|
+| The count | From 1, in the order the lexicon lists a word's pronunciations. A bare code means 1 |
+| Where it is accepted | Wherever a code for one word is: a string of codes, a list or a tuple, and both language cells of a dataset row |
+| The form | A code, a colon and a positive whole number in plain digits. `EN:0`, `EN:-1`, `EN:`, `EN:x`, `EN:1.0`, `EN:1:2`, `EN:01` and `:2` each raise `ValueError` |
+| `--` | Takes no number, since it names no lexicon. `--:2` raises `ValueError` |
+| One code for a whole row | May carry a number only when the row has exactly one word. A number belongs to one word |
+| The language | The number is no part of it. `EN` then `EN:2` is no change of language, and neither modality writes a language token there |
+| Orthography | Does not read the number. A row's characters are the same ids with it and without it |
+| A number too high | `ValueError` from `PhonemeTokenizer` (words to phoneme row ids), naming the word, the language, the number and how many the lexicon lists |
+| A word its lexicon lacks | No pronunciation, as without a number |
+| Reading a row back | `decode_with_languages` returns bare codes. The number is in no token |
+
+`orth_start` and `phon_start` build the start of a generated row, which has no words. So
+each refuses a numbered code.
+
+Nothing chooses the number. Which pronunciation a word has in its sentence is for whoever
+writes the dataset to supply. The first one listed is only the first, not the commonest.
+
+9242 of the 123472 English keys list more than one pronunciation, and none of the 7095
+Spanish keys does. Counted 2026-11-28. So a number above 1 is only ever valid on an
+English word. `tests/domain/tokenizer/test_pronunciation_numbers.py` pins the rules
+against phonemes written out by hand. See `docs/decisions/0021`.
+
 ## The orthographic vocabulary
 
 `CharacterTokenizer` (`bridge/domain/tokenizer/character_tokenizer.py`) holds 125 entries
@@ -239,18 +278,22 @@ four columns.
 | column | holds | when the column is missing |
 |---|---|---|
 | `word_raw` | the input string | the load raises `KeyError` |
-| `language` | the input's languages: one code, or one code per word | every word is English |
+| `language` | the input's languages: one code, or one code per word. A word's code may carry a pronunciation number, `EN EN:2 EN EN` | every word is English |
 | `target_raw` | the target string | the load raises `KeyError`, and the message names the fix |
-| `target_language` | the target's languages, in the same form | a row whose `language` is one code gives its target that code |
+| `target_language` | the target's languages, in the same form | a row whose `language` is one bare code gives its target that code |
 
 `target_raw` is required so that a misspelt column cannot train repetition in silence. For
 repetition, copy `word_raw` into `target_raw`. A per-word `language` says nothing about
 the target's words, so a row with one and no `target_language` raises `ValueError` at
-load, naming the row. A misspelt `language` or `target_language` header is not noticed:
-the column counts as missing, and the last column of the table applies.
+load, naming the row. So does a row whose `language` carries a pronunciation number, even
+on one code for one word. The number is about a word of the input. Handed on in silence,
+it would pick a pronunciation for a target nobody numbered. A misspelt `language` or
+`target_language` header is not noticed: the column counts as missing, and the last
+column of the table applies.
 
 Every language cell, on both sides, is checked when the file loads. A blank cell, `--`, an
-unsupported code or a wrong count raises `ValueError`, naming the row and the column. A
+unsupported code, a wrong count or a pronunciation number in the wrong form raises
+`ValueError`, naming the row and the column. A
 blank `word_raw` or `target_raw` cell raises the same way, and that is what a row missing
 its last field holds. A local csv whose rows hold one more field than its header also
 raises at load. That is what a comma between two codes does, and pandas would otherwise
@@ -259,15 +302,18 @@ read each row's first field as an index and load the codes as the words. A csv r
 the codes load as the words.
 
 `dataset.examples` is one list holding one `Example` per row: `input`, `input_languages`,
-`target` and `target_languages`. `shuffle` moves whole examples, so an input keeps its
-target and both keep their languages.
+`target` and `target_languages`. Each code is stored with its pronunciation number, as
+`EN:2`. `shuffle` moves whole examples, so an input keeps its target and both keep their
+languages and numbers.
 
 `dataset[i]` takes an `int` or a `slice` and returns a `BridgeBatch`. Rows are read by
 position only, since one spelling can sit under two languages and one input beside two
 targets. Nothing is encoded at load and nothing is kept between reads. Pronunciations are
 therefore not checked at load: a word with none, in the input or in the target, raises
 `RuntimeError` when its row is read, wherever the row sits, naming the row and the side.
-The dataset refuses such a row whichever pathway is training. A slice that selects no
+The dataset refuses such a row whichever pathway is training. A pronunciation number
+past those its word has is found at the same moment, since the load looks no word up. It
+raises the tokenizer's `ValueError`, which names the word and not the row. A slice that selects no
 rows raises `IndexError`. A nonword input reaches a model through
 `BridgeTokenizer.encode_input`, not through a dataset.
 
@@ -503,6 +549,11 @@ tests/domain/tokenizer/test_lexicon_coverage.py
                                       no word of a shipped lexicon encodes to [UNK]
 tests/domain/tokenizer/test_lexicon_spellings.py
                                       every lexicon spelling survives encode then decode
+tests/domain/tokenizer/test_pronunciation_numbers.py
+                                      a numbered code selects that pronunciation, against
+                                      phonemes written out by hand
+tests/domain/data/test_bridge_dataset_pronunciation_numbers.py
+                                      numbered codes in a dataset's language cells
 tests/test_documentation.py           asserts this document against the live system
 tests/test_diagram.py                 asserts BRIDGE-Models.drawio against the live model
 tests/fixtures/sync_diagram_table.py  rewrites the figure's feature table from phonreps.csv
@@ -681,3 +732,4 @@ is for is named here by its number.
 | [0018](decisions/0018-spanish-has-its-letters-and-phonemes-and-rows-stay-apart.md) | Sixteen Spanish characters and seven Spanish phonemes take ids after every existing one; where a phoneme's coding is debated the table takes the one that leaves rows farther apart; checkpoints saved before this are refused |
 | [0019](decisions/0019-the-phonological-decoder-chooses-a-kind-then-a-phoneme.md) | The phonological decoder chooses a kind of token, then a phoneme through the 31 phonetic features; labels and generated tokens are phoneme row ids; one generation loop serves both modalities; checkpoints saved before this are refused |
 | [0020](decisions/0020-phonology-carries-a-language-token.md) | A phonological row opens with the language token of its first word and holds one again where the language changes, as an orthographic row does; `phon_start` names the language phonological generation starts in |
+| [0021](decisions/0021-a-language-code-may-carry-a-pronunciation-number.md) | A word's language code may carry a pronunciation number, `EN:2`, counted from 1 in the lexicon's order; the number is no part of the language and orthography does not read it; nothing chooses it for the caller |

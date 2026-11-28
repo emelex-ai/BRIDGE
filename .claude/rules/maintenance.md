@@ -72,6 +72,13 @@ Since 2026-11-27 it also checks what the phonological language token of `docs/de
 - The map's count of language-token columns, and the rows it gives the language tokens, against the live table.
 - The call the map writes out for `Model.generate` now carries `phon_start`, which the signature check above already holds it to.
 
+Since 2026-11-28 it also checks what the pronunciation numbers of `docs/decisions/0021` wrote down:
+
+- The count of English keys that list more than one pronunciation, the count of English keys, and that no Spanish key lists more than one, in the map and the README, against the two lexicon files.
+- The two example rows the map lays out under "A word's code may carry a pronunciation number", each encoded with the codes the map gives and compared token for token.
+
+It was verified to fail on planted defects in copies of the two documents, 8 in all: a count of 9241 in the map and of 9243 in the README, a key total of 123473, a Spanish total of 7096, either example row shown with the other pronunciation of "read", the number moved to another word, and the numbered row deleted. The README's "Choosing a pronunciation" block is held by the check that runs every README example.
+
 `tests/test_diagram.py` does the same for `BRIDGE-Models.drawio`, the public architecture
 figure, as of 2026-11-07. It checks one page per pathway; block opacity against which modules
 each pathway actually fires, measured by forward hooks; the label of the block fed to the
@@ -131,6 +138,12 @@ general instruction to keep things updated.
   sound, the example words or the reason given for its row
 - a dataset column is added or removed, or what a missing column means changes; the README's
   "Dataset files" section says the same thing and moves with it
+- the form of a language code changes, such as what may follow its colon, or which calls
+  take a pronunciation number; the README's "Choosing a pronunciation" section says the
+  same thing and moves with it
+- a lexicon file changes which pronunciations a word lists, or their order. A
+  pronunciation number counts in that order, so every numbered dataset row means
+  something else. The test catches the count of keys with several, not a reordering
 - what `Model.generate` takes from its caller changes, such as `orth_start` or
   `max_new_tokens`; the README's "Generating" section says the same thing and moves with it
 - where position enters the model changes, or what bounds a sequence's length

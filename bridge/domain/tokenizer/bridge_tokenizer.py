@@ -73,7 +73,10 @@ class BridgeTokenizer:
                 the row unspecified: the ``"--"`` token orthographically and the English
                 lexicon phonologically. Omitting ``languages`` leaves every row
                 unspecified. Orthography marks each change of language inside a row;
-                phonology looks each word up in its own language.
+                phonology looks each word up in its own language. A word's code may
+                carry a pronunciation number (``"EN EN:2 EN"``): which of the
+                pronunciations its lexicon lists phonology uses, counted from 1.
+                Orthography does not read it.
 
         Returns:
             A :class:`BridgeInput` carrying orthography, and phonology when every word has
@@ -87,6 +90,8 @@ class BridgeTokenizer:
                 the lexicon" is an ordinary data condition a caller must be able to
                 handle, and "this language code does not exist" is a mistake to fix.
                 Reporting both the same way leaves a caller unable to tell them apart.
+                A pronunciation number past those the lexicon lists for its word is an
+                argument error.
         """
         phon = self.phoneme_tokenizer.encode_input(texts, languages)
         if phon is None:
