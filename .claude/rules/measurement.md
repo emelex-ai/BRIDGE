@@ -333,10 +333,11 @@ one. With the thread variables unset, all 1091 were run and passed, so no tolera
 them is tuned to one thread. The suite took 12.9 s before the pipeline
 stopped running `gc.collect()` every ten steps.
 
-With the phonological language token of `docs/decisions/0020` and the pronunciation
-numbers of `docs/decisions/0021` the suite gives `1387 passed, 7 skipped` in 18.37 to
-19.66 s by pytest's count: three runs of the same command on 2026-11-28 with
-`BRIDGE_DEVICE=cpu` and the two thread variables at 1, load average 4.8 to 6.0. Not run
+With the phonological language token of `docs/decisions/0020`, the pronunciation numbers
+of `docs/decisions/0021` and the punctuation rules of `docs/decisions/0022` the suite
+gives `1429 passed, 7 skipped` in 17.43 to 18.89 s by pytest's count: three runs of the
+same command on 2026-11-28 with `BRIDGE_DEVICE=cpu` and the two thread variables at 1,
+load average 4.0 to 5.2. Not run
 with the thread variables unset.
 
 `mypy` is clean over `bridge/`. CI enforces it rather than advising, as of 2026-09-16.

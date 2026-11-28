@@ -224,6 +224,58 @@ Spanish keys does. Counted 2026-11-28. So a number above 1 is only ever valid on
 English word. `tests/domain/tokenizer/test_pronunciation_numbers.py` pins the rules
 against phonemes written out by hand. See `docs/decisions/0021`.
 
+## Punctuation is written, not spoken
+
+Orthography keeps every character of a row. Phonology speaks only its words.
+`PhonemeTokenizer._spoken_as` (`bridge/domain/tokenizer/phoneme_tokenizer.py`) says what
+one written word is spoken as, and one principle covers it: **the lexicon decides which
+marks belong to a word.**
+
+Think of reading aloud. You see the comma and the quotation marks, and you say neither.
+You do say the apostrophe's word: "don't" is not "don" and "t".
+
+```
+"good morning," said mr. brown-bear!
+G UH1 D [SPC] M AO1 R N IH0 NG [SPC] S EH1 D [SPC] M IH1 S T ER0 [SPC] B R AW1 N [SPC] B EH1 R
+```
+
+| a word | is spoken as | example |
+|---|---|---|
+| held by the lexicon as written | that entry | `mr.`, `goin'`, `ice-cream`, `don't` |
+| held once marks are taken off its ends | the longest such spelling the lexicon holds | `goin',` is `goin'`; `(read)` is `read` |
+| not held whole, with hyphens or dashes inside | its parts, each a word of its own | `well-known` is `well` then `known` |
+| marks alone | nothing, not even a gap between words | `-`, `...`, a dash between two words |
+| anything else | no pronunciation, as for any word its lexicon lacks | `zzqxv,`, `3`, `&`, `50%` |
+
+The marks are `SILENT_MARKS`: `. , ; : ! ? ¿ ¡ ' " ( ) [ ] { }`, the hyphen, the two
+dashes, the ellipsis character, and the curved and angled quotation marks. A mark inside
+a word is never taken out. A symbol that stands for a word is not a mark: `&`, `%` and a
+digit each have a sound, which only the lexicon could supply.
+
+The typographic apostrophe (U+2019) is looked up as `'`, so `don’t` is `don't`.
+
+Three consequences follow from the one principle.
+
+- **A dotted lexicon key wins at the end of a sentence.** The English lexicon holds 47
+  keys that end in a period. `a.` is the letter, so "i saw a." ends in `EY1`. Four more
+  sound unlike the bare word: `calif.`, `in.`, `oct.` and `rep.`. Write the period
+  apart from the word to keep it out.
+- **A pronunciation number needs one entry.** A number past 1 on a word spoken as parts,
+  or as nothing, raises `ValueError`.
+- **A language change waits for a spoken word.** The language token is written before
+  the next word that is spoken, and the row still opens in its first word's language.
+
+A word of marks alone is still a word of its row, so it takes a language code like any
+other. Phonology does not expand numerals or symbols, and it builds no form the lexicon
+lacks: `puppy's` has no pronunciation though `puppy` does.
+
+Five typographic marks are silent in phonology and unknown to orthography: the curved
+apostrophe and quotation marks, the two dashes and the ellipsis character encode as
+`[UNK]` there, as any character outside the vocabulary does.
+
+`tests/domain/tokenizer/test_punctuation_in_phonology.py` pins the rules. Its oracle for
+a spoken row is the same row written without its marks. See `docs/decisions/0022`.
+
 ## The orthographic vocabulary
 
 `CharacterTokenizer` (`bridge/domain/tokenizer/character_tokenizer.py`) holds 125 entries
@@ -550,6 +602,8 @@ tests/domain/tokenizer/test_lexicon_coverage.py
 tests/domain/tokenizer/test_lexicon_spellings.py
                                       every lexicon spelling survives encode then decode
 tests/domain/tokenizer/test_pronunciation_numbers.py
+tests/domain/tokenizer/test_punctuation_in_phonology.py
+                                      which marks of a row phonology speaks
                                       a numbered code selects that pronunciation, against
                                       phonemes written out by hand
 tests/domain/data/test_bridge_dataset_pronunciation_numbers.py
@@ -733,3 +787,4 @@ is for is named here by its number.
 | [0019](decisions/0019-the-phonological-decoder-chooses-a-kind-then-a-phoneme.md) | The phonological decoder chooses a kind of token, then a phoneme through the 31 phonetic features; labels and generated tokens are phoneme row ids; one generation loop serves both modalities; checkpoints saved before this are refused |
 | [0020](decisions/0020-phonology-carries-a-language-token.md) | A phonological row opens with the language token of its first word and holds one again where the language changes, as an orthographic row does; `phon_start` names the language phonological generation starts in |
 | [0021](decisions/0021-a-language-code-may-carry-a-pronunciation-number.md) | A word's language code may carry a pronunciation number, `EN:2`, counted from 1 in the lexicon's order; the number is no part of the language and orthography does not read it; nothing chooses it for the caller |
+| [0022](decisions/0022-punctuation-is-written-and-not-spoken.md) | Phonology speaks a row's words and not its punctuation; the lexicon decides which marks belong to a word, the longest spelling it holds winning; a hyphenated word it lacks is spoken as its parts; numerals and symbols are not expanded |
