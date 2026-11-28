@@ -59,19 +59,22 @@ The ids of the 16 characters are pinned by hand in
 `spanish-patching/letters/03_ids_compare.py` and `10_baseline_vocab_mutations.py`.
 
 What the 24 test nodes still assert. The table was measured 2026-11-24 by mutating a copy
-of the recording 255 ways and running the nodes of both trees on each, and its vocabulary
-and recoded rows again on 2026-11-27, as above and below:
+of the recording 255 ways and running the nodes of both trees on each. Its vocabulary,
+recoded and phonological output rows were measured again on 2026-11-27, as above and
+below:
 
 | nodes | how they read the recording |
 |---|---|
 | 6 tokenizer: the orthographic ids and masks, and the phonological masks | exactly, as at `a3cb285` |
-| 3 tokenizer: the phonological feature sets of each side, and the targets | exactly, with three recorded feature sets rewritten by hand |
-| 1 vocabulary | exactly; `orth_vocab_size` as the size before the 16 Spanish characters |
+| 2 tokenizer: the phonological feature sets of each side | exactly, with three recorded feature sets rewritten by hand |
+| 1 tokenizer: the targets | the same, on the features of the row ids the labels now hold, read from the table |
+| 1 vocabulary | exactly; `orth_vocab_size` as the size before the 16 Spanish characters, and each recorded phonological id as the one feature column of the row the spec holds |
 | 1 gradient of the phonological embedding | the recording is checked to be the feature count over its own sets, and the model's gradient is compared with that count over the rewritten sets, both at the tolerance it has always had |
 | 1 gradient of the position table | exactly: the recording is the count of rows per slot, and no parameter is left for it to reach |
 | 1 input without phonology | exactly on the recorded stand-in; its generation is compared with an input carrying both modalities |
-| 3 generations that write phonology | form, the recorded `[BOS]` that opens each sequence, and each recorded length |
-| 2 embeddings, 4 logits, 2 generations that write orthography alone | form only: which outputs are filled, shape, dtype, finiteness, id range |
+| 3 generations that write phonology | that the recorded tokens, probabilities and vectors say one thing; then which fields are filled, the recorded `[BOS]` that opens each sequence, the id range and the dtype |
+| 3 logits that hold phonology | which outputs are filled, the recorded batch size, sequence length and dtype, and that each position is a distribution over the table's rows |
+| 2 embeddings, 1 logits and 2 generations that write orthography alone | form only: which outputs are filled, shape, dtype, finiteness, id range |
 
 That is 6 nodes reading the recording as they did and 18 changed. None is deleted and
 none is emptied: each still fails on some change to the recording. What the model
@@ -96,6 +99,25 @@ one thread, torch 2.12.0+cu130:
 
 Both comparators were checked on a planted difference first: one id moved by one, and one
 float moved by one unit in the last place.
+
+**The phonological output is superseded too, and the file was still not touched.** The
+recording was made by a decoder that answered 35 yes or no questions at each position.
+The decoder now chooses a row of the phoneme table (`docs/decisions/0019`), so labels and
+generated tokens are row ids and the model returns the log-probability of every row. Nine
+nodes changed: the vocabulary, the targets, the input without phonology, three logits and
+three generations. Each reads what the recording still says, as the table above gives.
+The recorded lengths of the three generations are no longer asserted: every recorded
+phonological row ended on its first step, which was a fact about those weights. Measured
+2026-11-27 on CPU at `9fe6f58`, one thread, torch 2.12.0+cu130:
+
+| what | reading | script |
+|---|---|---|
+| 11 changes to a copy of the recording: the three recorded ids, a target bit, the shape, length and dtype of the logits, a bit of `phon_vecs`, a row's opening token, the dtype of `phon_probs`, and the stand-in | 11 of 11 fail the node that reads them; the copy unchanged passes all 24 | `kind-and-phoneme-readers/mutate_recording.py` |
+| the fixture's sha256, before and after | `6fcb20933ec3f3a4` both times | the same |
+| the pathways that write orthography alone, against `412c543` at one seed: parameters at build, 12 optimizer steps, logits, a generation | 165 of 165 shared tensors, 12 of 12 losses and every logit, generated id and probability bitwise equal on `o2o` and `p2o`. At another seed 86 of 165 are equal | `kind-and-phoneme-readers/orth_side.py`, `orth_compare.py` |
+
+That last row holds because the two readers are the last modules built, so no other
+parameter's draws from the seed depend on their shapes.
 
 **Three recorded phonemes are coded differently, and the file was still not touched.**
 `docs/decisions/0018` recodes eight rows of the table. The fixture's nine words use three
@@ -136,9 +158,12 @@ one model, so the table names it.
 
 | model | comparison | max relative loss deviation | relative L2 parameter distance |
 |---|---|---|---|
-| this model: an orthographic vocabulary of 125, the table of record 0018, 167 parameter tensors | one thread against 6 | 1.262e-07 | 4.817e-06 |
-| this model | one thread against 4 | 1.891e-07 | 5.519e-06 |
+| this model: the two phonological readers of record 0019, 169 parameter tensors | one thread against 6 | 1.955e-07 | 1.130e-05 |
+| this model | one thread against 4 | 1.955e-07 | 1.618e-05 |
 | this model | rerun at one thread | 0.0 | 0.0 |
+| `412c543`: an orthographic vocabulary of 125, the table of record 0018, 167 tensors | one thread against 6 | 1.262e-07 | 4.817e-06 |
+| `412c543` | one thread against 4 | 1.891e-07 | 5.519e-06 |
+| `412c543` | rerun at one thread | 0.0 | 0.0 |
 | `109b0a0`: an orthographic vocabulary of 125, the table of `3d28ee9` | one thread against 6 | 2.309e-07 | 5.049e-06 |
 | `109b0a0` | one thread against 4 | 1.260e-07 | 4.826e-06 |
 | `109b0a0` | rerun at one thread | 0.0 | 0.0 |
@@ -151,25 +176,25 @@ one model, so the table names it.
 | the tree of 2026-08-30: position tables | another BLAS thread count | 2.229e-07 | 9.559e-06 |
 | the tree of 2026-08-30 | rerun | 0.0 | 0.0 |
 
-So a change to this model whose loss trajectory stays within roughly **1.9e-07** relative
-is inside the floor. The first twelve rows share one protocol: 12 steps of `single_step`,
-`d_model=32`, `nhead=2`, the default `d_embedding` (2 for this model, `109b0a0` and
-`3d28ee9`, 1 at `a3cb285`), seed 0, batch 8, over the `o2p`, `p2p`, `p2o` and `op2op` pathways, torch
-2.12.0+cu130, on CPU, on a machine whose default is 6 threads. Record 0017 names the
-script. The first six were measured 2026-11-27 with that script unmodified
-(`spanish-patching/merged/noise_floor.sh` and `spanish-patching/letters/13_noise_floor.sh`
-run it). The six below them were measured
+So a change to this model whose loss trajectory stays within roughly **2.0e-07** relative
+is inside the floor. The first fifteen rows share one protocol: 12 steps of `single_step`,
+`d_model=32`, `nhead=2`, the default `d_embedding` (2 from `3d28ee9` on, 1 at `a3cb285`),
+seed 0, batch 8, over the `o2p`, `p2p`, `p2o` and `op2op` pathways, torch 2.12.0+cu130,
+on CPU, on a machine whose default is 6 threads. Record 0017 names the script. The first
+nine were measured 2026-11-27 with that script unmodified
+(`kind-and-phoneme-readers/noise_floor.sh`, `spanish-patching/merged/noise_floor.sh` and
+`spanish-patching/letters/13_noise_floor.sh` run it). The six below them were measured
 2026-11-24, and the three of `3d28ee9` came out digit for digit the same when run again
 in the session of 2026-11-27. The last two rows were measured 2026-08-30 on CPU: 12 Adam
 steps, `d_model=32`, batch 8, the same four pathways.
 
 The instrument was checked on this model. `global_embedding` scaled by 1 + 1e-3 reads
-9.971e-05 and 2.171e-04, with 0 of 12 losses bitwise equal on every pathway. Scaled by
-1 + 1e-6 it reads 1.891e-07 and 6.881e-06, which is inside the floor: a change that small
+7.055e-05 and 3.024e-04, with 0 of 12 losses bitwise equal on every pathway. Scaled by
+1 + 1e-6 it reads 2.248e-07 and 1.612e-05, which is at the floor: a change that small
 cannot be told from a thread count.
 
 Re-measure rather than reuse these figures if the shapes, the optimizer or the device
-change. Reruns of an unchanged tree are bit-exact, 167 of 167 tensors, so any nonzero
+change. Reruns of an unchanged tree are bit-exact, 169 of 169 tensors, so any nonzero
 difference between two runs of the same code indicates a real nondeterminism, not noise.
 
 A default model has 169 parameter tensors and 625568 scalars, at `d_embedding` 2 and an
@@ -210,8 +235,10 @@ re-measured there, and any claim of GPU equivalence is currently unsupported. Ev
 in `docs/decisions/0015`, the per-word language record, is CPU only too, as of 2026-11-22.
 So is every number in `docs/decisions/0016`, the input and target record, as of 2026-11-23.
 So is every number in `docs/decisions/0017`, the position record, as of 2026-11-24. So
-is every number of the Spanish letters change, issue #237, as of 2026-11-27, and that
-includes the noise floor of this model.
+is every number of the Spanish letters change, issue #237, as of 2026-11-27. So is the
+noise floor of this model. The comparison of the two readers with the 35 classifiers, in
+`docs/decisions/0019`, ran on the RTX 5080 only, each tree against itself across seeds,
+and no float of one device was compared with a float of another.
 
 CUDA *behaviour* has been measured, on an RTX 5080 with torch 2.12.0+cu130: device
 resolution and comparison, that a constructed model is entirely on one device, and that all
@@ -233,11 +260,22 @@ explicit `.to()`, and one optimizer step on that batch gives a finite loss on ea
 Script: `spanish-patching/letters/14_cuda_behaviour.py`. No CUDA float was compared with
 a CPU float.
 
+And again on this model, with the two phonological readers, on 2026-11-27 at `9fe6f58`,
+RTX 5080, torch 2.12.0+cu130. A model built on the process device sits on `cuda:0`, its
+169 parameters and 3 buffers. On each of the five pathways one optimizer step and one
+`evaluate` are finite and a generation comes back on `cuda:0`, with no explicit `.to()`,
+on a batch of short rows and on one whose rows are past 70 tokens. A half-precision and
+a bfloat16 model generate on all five pathways, on CPU and on the GPU, where at
+`412c543` the three that write orthography raised. Scripts:
+`kind-and-phoneme-readers/cuda_behaviour.py` and `half_precision.py`. No CUDA float was
+compared with a CPU float.
+
 Since #229, initialisation no longer depends on the device: weights are drawn on the default
 device and then moved, so a seed gives bitwise identical parameters on CPU and CUDA, measured
-167/167 at seed 5 on 2026-11-27, on this model. Two seeds on one device differ in 81 of
-167, the rest being biases and norm weights that start at 0 or 1. A CPU-recorded
-fingerprint is therefore a valid starting point for a CUDA run, which it was not before.
+169/169 at seed 5 on 2026-11-27, on this model. Two seeds on one device share only the
+tensors that start at 0 or 1, the biases and norm weights: 86 of 165 at `412c543`. A
+CPU-recorded fingerprint is therefore a valid starting point for a CUDA run, which it was
+not before.
 
 `device_manager` no longer defaults to CPU unconditionally. It reads `BRIDGE_DEVICE`, so a
 measurement script inherits whatever the shell exports. Record the device the run actually
@@ -247,12 +285,12 @@ unaffected, but probes are not covered by that.
 ## Two integer id spaces
 
 Both are `torch.long` and nothing but naming separates them. Confusing them produces silently
-wrong output rather than an error.
+wrong output rather than an error. Since record 0019 every id outside the table is a row id.
 
 | space | range | what it indexes | where it appears |
 |---|---|---|---|
-| row | 0 to 97 | phoneme table rows (93 phonemes and 5 specials) | the phonological `ids` of `BridgeInput.phon` and `BridgeTarget.phon`, `Model.embed_phon_tokens` |
-| feature | 0 to 35 | phonetic feature columns (31 base plus 5 specials) | `GenerationOutput.phon_tokens`, `PhonemeTokenizer.decode`, `VocabSpec.phon_*_id`, the phonological `labels` of `BridgeTarget.phon` |
+| row | 0 to 97 | phoneme table rows (93 phonemes and 5 specials) | the phonological `ids` and `labels` of `BridgeInput.phon` and `BridgeTarget.phon`, `GenerationOutput.phon_tokens`, `VocabSpec.phon_*_row`, `Model.embed_phon_tokens`, `PhonemeTokenizer.decode` |
+| feature | 0 to 35 | phonetic feature columns (31 base plus 5 specials) | `PhonemeTable.features_of`, and the rows of the model's `phonology_embedding`. Nothing a caller is handed |
 
 Current table fingerprint: `7ec53c751f53eb0a`. A checkpoint recording a different one was
 trained against a different `phonreps.csv` and its phoneme ids may not mean the same things.
@@ -268,18 +306,20 @@ uv run ruff check . && uv run ruff format --check .
 The suite runs in about fifteen and a half seconds. The pronunciation lexicon parse is
 memoised process-wide, and a change that takes the suite well past that figure has
 probably reintroduced per-instance parsing, which cost 45 seconds before the memo
-(measured 2026-08-30). Currently 1097 passed and 6 skipped, in 15.37 to 15.79 s by
-pytest's own count and 18.40 to 18.76 s of wall clock, which includes interpreter start.
-Measured 2026-11-27 at `6cd859f`: three runs of `pytest -q -p no:cacheprovider` with
-`OMP_NUM_THREADS=1` and `MKL_NUM_THREADS=1`, load average 3.7 to 4.0. The 1046 tests of
-`3d28ee9` took 12.07 to 12.26 s by pytest's count in the same session, the two suites run
-alternately. That is 51 more tests and about 3.3 s more than `3d28ee9`. Two of the new
-tests read every word of both lexicons, one through each tokenizer, and each takes about
-1.7 s alone. Script: `spanish-patching/letters/12_suite_timing.sh`, output in
-`spanish-patching/merged/`. The 6 skips are six cases of one test, each a pathway that
-does read the modality the case leaves out. No test is skipped for want of a GPU on a
-machine that has one. With the thread variables unset, all 1097 were run and passed, so
-no tolerance in them is tuned to one thread. The suite took 12.9 s before the pipeline
+(measured 2026-08-30). Currently 1091 passed and 7 skipped, in 15.40 to 15.62 s by
+pytest's own count and 18.27 to 18.66 s of wall clock, which includes interpreter start.
+Measured 2026-11-27 on the code of `9fe6f58`: three runs of `pytest -q -p no:cacheprovider`
+with `OMP_NUM_THREADS=1` and `MKL_NUM_THREADS=1`, load average 2.7 to 3.6. That is no
+slower than the 1097 tests of `412c543`, which took 15.37 to 15.79 s earlier the same
+day. Run alternately in this session they took 23 to 45 s: one of them asks GitHub which
+issues are open, and the answer was slow. Two of the tests read every word of both
+lexicons, one through each tokenizer, and each takes about 1.7 s alone. Script:
+`spanish-patching/letters/12_suite_timing.sh`, output in `kind-and-phoneme-readers/`.
+Six of the 7 skips are six cases of one test, each a pathway that does read the modality
+the case leaves out. The seventh is the test that asks GitHub, which skips while no issue
+is listed under Known defects. No test is skipped for want of a GPU on a machine that has
+one. With the thread variables unset, all 1091 were run and passed, so no tolerance in
+them is tuned to one thread. The suite took 12.9 s before the pipeline
 stopped running `gc.collect()` every ten steps.
 
 `mypy` is clean over `bridge/`. CI enforces it rather than advising, as of 2026-09-16.

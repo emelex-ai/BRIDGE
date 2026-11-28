@@ -1,6 +1,9 @@
 # 0017. Positions are computed for any length
 
-Status: Accepted
+Status: Accepted, amended by [0019](0019-the-phonological-decoder-chooses-a-kind-then-a-phoneme.md)
+
+> One detail is amended. A phonological row is finished when it holds the `[EOS]` row id,
+> not when the `[EOS]` feature is on at one of its positions. See 0019.
 Date: 2026-11-24
 Supersedes parts of [0002](0002-phoneme-row-ids-replace-ragged-feature-lists.md) and
 [0008](0008-generation-seeds-the-training-prefix.md), and amends

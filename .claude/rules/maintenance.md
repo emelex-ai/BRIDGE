@@ -60,6 +60,13 @@ Since 2026-11-27 it also checks two tables the row coding of `docs/decisions/001
 
 Each was verified to fail on planted defects in a copy of the map, 6 in all: `NG` listed with `alveolar`, the `WH` row deleted, a pair dropped, a pair added that is two features apart, a pair filed under the wrong feature, and a count of 20.
 
+Since 2026-11-27 it also checks what the two phonological readers of `docs/decisions/0019` wrote down:
+
+- The map gives the phonological output as one score for each row of the phoneme table, in the flow and in the section on the readers, against the live table.
+- The map's tensor listing gives `target.phon.labels` the rank and dtype of a live batch's, which is now `(batch, seq)`.
+
+Each was verified to fail on a planted defect in a copy of the tree: a width of 97 in the flow, and the labels listed with a feature axis. So was the recorded parameter count, with 167 tensors planted.
+
 `tests/test_diagram.py` does the same for `BRIDGE-Models.drawio`, the public architecture
 figure, as of 2026-11-07. It checks one page per pathway; block opacity against which modules
 each pathway actually fires, measured by forward hooks; the label of the block fed to the
@@ -91,6 +98,8 @@ Since 2026-11-24 it also checks where the figure says position enters. The two g
 
 It was verified to fail on 12 planted defects. Seven were in copies of the figure: "+ Position" back on an embedding label or on a decoder's feed, "(rotary position)" dropped from a group, added to the mixer or moved behind cross-attention, the two group labels exchanged, and an arrow note naming position. Five were in the code: the rotation switched off, a position term added in an embedder, and a slot signal fed to the mixer, to a cross-attention between modalities, and to a decoder's cross-attention. The figure as it stood before that change fails the check 25 ways.
 
+Since 2026-11-27 the output box's table is checked as the two readers see a label. Its columns are the labels of "cat", its phonemes and then `[EOS]`. Its rows are the phonetic features any of them has, so the `[EOS]` column holds no feature. A line under it says a phoneme is chosen through its features and `[EOS]` as a kind of token. It was verified to fail on two planted defects in copies of the figure: that line replaced with another, and one digit flipped.
+
 Drift in any of those is a **failing test naming the file to edit**, not a document nobody
 notices has gone wrong. Each planted defect was verified to fail the suite before the tests
 were trusted.
@@ -107,6 +116,8 @@ general instruction to keep things updated.
 - a pathway is added, removed, or changes what it reads or writes
 - a module is added, removed, renamed, or takes on a different responsibility
 - a shape or dtype anywhere in the documented data flow changes
+- the kinds the phonological decoder chooses between change, or how a phoneme's score is
+  built from its features; the test catches the output's width, not the section's reasons
 - a row of `phonreps.csv` is recoded; the tests catch the two tables, not the sentence
   beside each that says why
 - a phoneme is added to `phonreps.csv`; the test catches its row and its features, not the
@@ -131,6 +142,8 @@ general instruction to keep things updated.
 - an operation inside a drawn block changes, such as a residual, a norm or a mask
 - a label in `tests/test_diagram.py`'s block tables is renamed, in the same change
 - where position enters the model changes, since two group labels say where it does
+- what a phonological label is changes, since the output box draws one and says how it is
+  chosen
 - `bridge/core/phonreps.csv` changes. Run `uv run python tests/fixtures/sync_diagram_table.py`, which rewrites the output boxes' feature table from the live targets and leaves everything else untouched; on an up-to-date file it changes nothing.
 
 Render every page after editing and look at it; the test does not see layout.

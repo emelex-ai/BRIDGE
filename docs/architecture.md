@@ -400,7 +400,7 @@ and both are filled in. The second is read only when the first says "phoneme".
 The phoneme reader is 31 separate yes or no questions, one for each feature, asked on the
 condition that the answer is a real phoneme. It can write no vector that is not a row.
 What it cannot do is hold "K or S" without giving some probability to `T` and `X`, which
-are the place of one with the manner of the other. See `docs/specs/phonology-kind-and-phoneme-readers.md`.
+are the place of one with the manner of the other. See `docs/decisions/0019`.
 
 Four metrics score the chosen rows against the labels.
 
@@ -665,3 +665,4 @@ is for is named here by its number.
 | [0016](decisions/0016-a-training-example-is-an-input-and-a-target.md) | A training example is an input and a target, held in five types named for their side; `target_raw` is required, and the caller names the language orthographic generation starts in |
 | [0017](decisions/0017-positions-are-computed-for-any-length.md) | Position is a rotation inside the self-attention of the encoders and decoders, computed for any length; generation takes a required `max_new_tokens`; `d_embedding` defaults to 2; checkpoints from a model with position tables are refused |
 | [0018](decisions/0018-spanish-has-its-letters-and-phonemes-and-rows-stay-apart.md) | Sixteen Spanish characters and seven Spanish phonemes take ids after every existing one; where a phoneme's coding is debated the table takes the one that leaves rows farther apart; checkpoints saved before this are refused |
+| [0019](decisions/0019-the-phonological-decoder-chooses-a-kind-then-a-phoneme.md) | The phonological decoder chooses a kind of token, then a phoneme through the 31 phonetic features; labels and generated tokens are phoneme row ids; one generation loop serves both modalities; checkpoints saved before this are refused |

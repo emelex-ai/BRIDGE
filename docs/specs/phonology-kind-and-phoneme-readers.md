@@ -1,6 +1,6 @@
 # Spec: the phonological decoder chooses a kind, then a phoneme
 
-Status: decided 2026-11-27, when Nathan asked for the spec to be implemented as it recommends. The decision records for the two PRs carry the numbers measured on the shipped code. The numbers here are the prototype's and the research's. Every number was measured at commit `412c543`, torch 2.12.0+cu130, float32, on the device each paragraph names. Scripts and outputs are listed under Evidence.
+Status: decided 2026-11-27, when Nathan asked for the spec to be implemented as it recommends. Section 2 (PR 1, the two readers) is described as shipped by decision record 0019, `docs/decisions/0019-the-phonological-decoder-chooses-a-kind-then-a-phoneme.md`, which carries the numbers measured on the shipped code. The numbers here are the prototype's and the research's. Every number was measured at commit `412c543`, torch 2.12.0+cu130, float32, on the device each paragraph names. Scripts and outputs are listed under Evidence.
 
 ## The answer
 
@@ -242,7 +242,7 @@ Each is shown to fail on a planted defect before it is trusted.
 
 **Golden master.** `tests/fixtures/phon_baseline.pt` is not touched. It records phonological targets as `(9, 10, 35)` feature vectors and logits as `(batch, 2, seq, 35)`. The targets node reads the recording through `features_of`, so it still compares exactly. The logits nodes of the pathways that write phonology, and the three generations that write phonology, lose the recorded shape and keep what else still holds. The count of changed nodes is measured in the PR, by the same mutation method record 0017 used.
 
-**Figure.** `BRIDGE-Models.drawio` draws one "Phonology (features)" output box holding a grid of zeros and ones. It is redrawn on all five pages: the phonology decoder feeds a kind reader and a phoneme reader, and the output box shows the chosen phonemes. `tests/test_diagram.py` checks that grid against the live targets, and `tests/fixtures/sync_diagram_table.py` rewrites it. Both change with the drawing.
+**Figure.** `BRIDGE-Models.drawio` draws one "Phonology (features)" box in the target area, holding a grid of zeros and ones for the labels of "cat". The box keeps its grid, as the two readers see a label: the `[EOS]` column holds no feature, and a line under the grid says a phoneme is chosen through its features and `[EOS]` as a kind of token. The figure draws no output layer for either modality, so no block is added. `tests/test_diagram.py` checks the grid and the line against the live labels, and `tests/fixtures/sync_diagram_table.py` rewrites them.
 
 **Documents.** `docs/architecture.md` (the tensor listing, the id-space section, the flow block, generation), `README.md`, `.claude/rules/measurement.md` (parameter counts, the id-space table, the noise floor) and `.claude/rules/maintenance.md`. One decision record for each PR. Record 0005, on the pad id the phonological metrics take, and record 0009, on what a finished sequence emits, are amended by the first.
 
