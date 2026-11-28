@@ -45,9 +45,10 @@ def _find_in_pydantic(model_obj, attr_name):
 
 class TestConfigDrivesArchitecture:
     def test_embedding_layer_sizes_match_config_vocab(self):
-        model = _build_test_model(orth_vocab_size=50, phon_vocab_size=36)
+        # The orthographic size is free. The phonological one is the table's.
+        model = _build_test_model(orth_vocab_size=50, phon_vocab_size=PHONEME_TABLE.vocab_size)
         assert model.orthography_embedding.num_embeddings == 50
-        assert model.phonology_embedding.num_embeddings == 36
+        assert model.phonology_embedding.num_embeddings == PHONEME_TABLE.vocab_size == 39
 
     def test_changing_vocab_size_in_config_changes_param_count(self):
         small = _build_test_model(orth_vocab_size=50)

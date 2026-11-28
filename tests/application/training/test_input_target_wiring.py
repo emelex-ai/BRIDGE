@@ -411,12 +411,13 @@ def test_a_batch_whose_sides_differ_trains_evaluates_and_generates(pairs, make, 
 
     Oracles. Training: a step moves parameters and names both sides in what it reports,
     and six steps on the same rows bring the evaluated loss down by a tenth or more
-    (measured: to between 0.63 and 0.81 of its start, by pathway), so the steps train.
+    (measured 2026-11-27 on CPU: to between 0.73 and 0.80 of its start, by pathway), so
+    the steps train.
     That they train against the target is the step reference test's to show, by the
     parameters a step leaves: the loss falls as far with the two sides exchanged.
     Evaluation: the metrics of exactly the modalities the pathway writes. Generation: one
-    output row per input row, opening with the start built from the target's first-word
-    languages.
+    output row per input row, opening in each modality written with the start built from
+    the target's first-word languages.
     """
     pipeline = make(pathway)
     model, tokenizer, examples = pipeline.model, pairs.tokenizer, pairs.examples
@@ -445,20 +446,31 @@ def test_a_batch_whose_sides_differ_trains_evaluates_and_generates(pairs, make, 
     )
 
     batch = pairs[rows]
-    start = tokenizer.orth_start([e.target_languages[0] for e in examples])
-    assert torch.equal(start, batch.target.orth.ids[:, :2])
-    assert not torch.equal(start, batch.input.orth.ids[:, :2]), "the languages must differ"
+    first_languages = [e.target_languages[0] for e in examples]
+    starts = {
+        "orth": tokenizer.orth_start(first_languages),
+        "phon": tokenizer.phon_start(first_languages),
+    }
+    for modality, start in starts.items():
+        assert torch.equal(start, getattr(batch.target, modality).ids[:, :2])
+        assert not torch.equal(start, getattr(batch.input, modality).ids[:, :2]), (
+            "the languages must differ"
+        )
     output = model.generate(
-        batch.input, pathway, max_new_tokens=6, orth_start=start, deterministic=True
+        batch.input,
+        pathway,
+        max_new_tokens=6,
+        orth_start=starts["orth"],
+        phon_start=starts["phon"],
+        deterministic=True,
     )
     assert output.global_encoding.shape[0] == len(pairs)
-    if "orth" in writes:
-        assert torch.equal(output.orth_tokens[:, :2], start)
-    else:
-        assert output.orth_tokens is None
-    assert (output.phon_tokens is not None) == ("phon" in writes)
-    if "phon" in writes:
-        assert len(output.phon_tokens) == len(pairs)
+    for modality, start in starts.items():
+        tokens = getattr(output, f"{modality}_tokens")
+        if modality in writes:
+            assert torch.equal(tokens[:, :2], start)
+        else:
+            assert tokens is None
 
 
 @pytest.mark.parametrize("pathway", PATHWAYS)

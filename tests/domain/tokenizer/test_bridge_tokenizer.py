@@ -70,12 +70,13 @@ class TestMultilingual:
         es_idx = bridge_tokenizer.char_tokenizer.char_2_idx["ES"]
         assert inputs.orth.ids[0, 0].item() == es_idx
         # "hola" is AO1 L AA0 in the Spanish lexicon and HH OW1 L AH0 in the English one,
-        # so the phoneme rows say which lexicon was read. 86 and 87 are [BOS] and [EOS].
-        assert inputs.phon.ids.tolist() == [[86, 22, 67, 0, 87]]
-        # The target reads the same lexicon: the decoder is fed [BOS] and the phonemes.
+        # so the phoneme rows say which lexicon was read. 100, 86 and 87 are [ES], [BOS]
+        # and [EOS].
+        assert inputs.phon.ids.tolist() == [[100, 86, 22, 67, 0, 87]]
+        # The target reads the same lexicon: the decoder is fed [ES], [BOS] and the phonemes.
         target = bridge_tokenizer.encode_target(["hola"], ["ES"])
         assert target.orth.ids[0, 0].item() == es_idx
-        assert target.phon.ids.tolist() == [[86, 22, 67, 0]]
+        assert target.phon.ids.tolist() == [[100, 86, 22, 67, 0]]
 
     def test_code_switching_in_one_batch(self, bridge_tokenizer):
         inputs = bridge_tokenizer.encode_input(["hola", "world"], ["ES", "EN"])
@@ -83,8 +84,13 @@ class TestMultilingual:
         en_idx = bridge_tokenizer.char_tokenizer.char_2_idx["EN"]
         assert inputs.orth.ids[0, 0].item() == es_idx
         assert inputs.orth.ids[1, 0].item() == en_idx
+        # Phoneme rows 100 and 99 are [ES] and [EN].
+        assert inputs.phon.ids[:, 0].tolist() == [100, 99]
 
     def test_default_no_language_uses_placeholder(self, bridge_tokenizer):
         placeholder_idx = bridge_tokenizer.char_tokenizer.char_2_idx["--"]
         assert bridge_tokenizer.encode_input(["cat"]).orth.ids[0, 0].item() == placeholder_idx
         assert bridge_tokenizer.encode_target(["cat"]).orth.ids[0, 0].item() == placeholder_idx
+        # Phoneme row 98 is [--].
+        assert bridge_tokenizer.encode_input(["cat"]).phon.ids[0, 0].item() == 98
+        assert bridge_tokenizer.encode_target(["cat"]).phon.ids[0, 0].item() == 98

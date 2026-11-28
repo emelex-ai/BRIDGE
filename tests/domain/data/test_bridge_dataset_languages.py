@@ -116,19 +116,20 @@ def test_a_spanish_phrase_row_gets_spanish_phonemes(dataset):
     Through the dataset this time: a row's language has to reach each of its words, which
     a lookup keyed by the whole phrase cannot do.
     """
-    assert dataset[0].input.phon.ids.tolist() == [[86, 69, 22, 89, 68, 27, 87]]
-    assert dataset[1].input.phon.ids.tolist() == [[86, 69, 33, 89, 68, 32, 87]]
+    assert dataset[0].input.phon.ids.tolist() == [[100, 86, 69, 22, 89, 68, 27, 87]]
+    assert dataset[1].input.phon.ids.tolist() == [[99, 86, 69, 33, 89, 68, 32, 87]]
     # The target is the same string in the same language: fed without its [EOS].
-    assert dataset[0].target.phon.ids.tolist() == [[86, 69, 22, 89, 68, 27]]
-    assert dataset[1].target.phon.ids.tolist() == [[86, 69, 33, 89, 68, 32]]
+    assert dataset[0].target.phon.ids.tolist() == [[100, 86, 69, 22, 89, 68, 27]]
+    assert dataset[1].target.phon.ids.tolist() == [[99, 86, 69, 33, 89, 68, 32]]
 
 
 def test_one_spelling_under_two_languages_keeps_both_in_a_slice(dataset):
-    """Oracle: hand-written rows. "no" as EN and "no" as ES, side by side."""
+    """Oracle: hand-written rows. "no" as EN and "no" as ES, side by side. Each opens with
+    its own language's row, 99 for ``[EN]`` and 100 for ``[ES]``."""
     batch = dataset[2:4]
     assert lang_names(dataset, batch) == ["EN", "ES"]
-    assert batch.input.phon.ids.tolist() == [[86, 69, 33, 87], [86, 69, 22, 87]]
-    assert batch.target.phon.ids.tolist() == [[86, 69, 33], [86, 69, 22]]
+    assert batch.input.phon.ids.tolist() == [[99, 86, 69, 33, 87], [100, 86, 69, 22, 87]]
+    assert batch.target.phon.ids.tolist() == [[99, 86, 69, 33], [100, 86, 69, 22]]
 
 
 def test_every_row_equals_the_tokenizer_called_with_its_cell(dataset):

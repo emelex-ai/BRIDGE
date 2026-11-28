@@ -53,9 +53,9 @@ def test_a_working_pipeline_assembles_from_the_top_level_package_alone(tmp_path)
     ``single_step`` rather than only constructing the pipeline, because a public API that
     builds an object which cannot compute anything is not sufficient either.
 
-    Oracle: an invariant with an analytic anchor. The ``o2p`` loss is cross entropy over
-    two classes per phonetic feature column, so an untrained model scores near chance,
-    ``log 2`` or about 0.693 nats. The assertion stays at finiteness and sign rather than
+    Oracle: an invariant. The ``o2p`` loss is the mean negative log-probability of each
+    label among the rows of the phoneme table, so it is positive for a model that is not
+    certain of every label. The assertion stays at finiteness and sign rather than
     pinning a number, because the claim under test is that the pipeline computes at all,
     and a broken forward pass gives ``nan``, ``inf`` or exactly zero.
     """
@@ -157,11 +157,13 @@ def test_an_example_has_no_single_type_for_both_sides():
 
 
 def test_generation_is_reachable_from_the_top_level_package_alone():
-    """Reading a word and spelling it in a named language, with top-level imports only.
+    """Reading a word, then spelling it and saying it in a named language, with top-level
+    imports only.
 
-    Oracle: the start the caller built. The first two generated ids are that start, so
-    the public names are enough to encode an input, name the output language and
-    generate.
+    Oracle: the starts the caller built. The first two generated ids of each modality are
+    its start, so the public names are enough to encode an input, name the output
+    language and generate. Orthographic ids 8 and 7 are ``ES`` and ``EN`` and 0 is
+    ``[BOS]``; phoneme rows 100 and 99 are ``[ES]`` and ``[EN]`` and 86 is ``[BOS]``.
     """
     from bridge import BridgeInput, BridgeTokenizer, Model, ModelConfig, VocabSpec
 
@@ -172,6 +174,15 @@ def test_generation_is_reachable_from_the_top_level_package_alone():
     inputs = tokenizer.encode_input(["cat", "no me"], ["EN", "ES"])
     assert isinstance(inputs, BridgeInput)
 
-    start = tokenizer.orth_start(["ES", "EN"])
-    output = model.generate(inputs, "o2o", max_new_tokens=6, orth_start=start, deterministic=True)
-    assert output.orth_tokens[:, :2].tolist() == start.tolist() == [[8, 0], [7, 0]]
+    orth_start = tokenizer.orth_start(["ES", "EN"])
+    phon_start = tokenizer.phon_start(["ES", "EN"])
+    output = model.generate(
+        inputs,
+        "op2op",
+        max_new_tokens=6,
+        orth_start=orth_start,
+        phon_start=phon_start,
+        deterministic=True,
+    )
+    assert output.orth_tokens[:, :2].tolist() == orth_start.tolist() == [[8, 0], [7, 0]]
+    assert output.phon_tokens[:, :2].tolist() == phon_start.tolist() == [[100, 86], [99, 86]]

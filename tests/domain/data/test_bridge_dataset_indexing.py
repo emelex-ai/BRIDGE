@@ -110,12 +110,13 @@ def test_nothing_is_kept_between_reads(tmp_path):
     homographs = BridgeDataset(DatasetConfig(dataset_filepath=str(path)))
 
     for _ in range(2):
-        assert homographs[0].input.phon.ids.tolist() == [[86, 69, 33, 87]]
-        assert homographs[1].input.phon.ids.tolist() == [[86, 69, 22, 87]]
+        assert homographs[0].input.phon.ids.tolist() == [[99, 86, 69, 33, 87]]
+        assert homographs[1].input.phon.ids.tolist() == [[100, 86, 69, 22, 87]]
         # Every word's language counts, not the first word's alone: these two rows differ
-        # only in the second word, "me", M IY1 in English and M EH1 in Spanish.
-        assert homographs[2].input.phon.ids.tolist() == [[86, 69, 22, 89, 68, 32, 87]]
-        assert homographs[3].input.phon.ids.tolist() == [[86, 69, 22, 89, 68, 27, 87]]
+        # only in the second word, "me", M IY1 behind an [EN] in English and M EH1 in
+        # Spanish.
+        assert homographs[2].input.phon.ids.tolist() == [[100, 86, 69, 22, 89, 99, 68, 32, 87]]
+        assert homographs[3].input.phon.ids.tolist() == [[100, 86, 69, 22, 89, 68, 27, 87]]
     assert homographs[0] is not homographs[0]
 
 

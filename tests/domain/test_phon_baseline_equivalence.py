@@ -5,7 +5,7 @@ before the phonological refactor (issue #221). This module rebuilds the same obj
 asserts every recorded value that still describes them.
 
 **The fixture is immutable.** Regenerating it to make a test pass destroys the only thing
-it is for. Six groups of recorded values are superseded. Each is handled by reducing its
+it is for. Seven groups of recorded values are superseded. Each is handled by reducing its
 assertions here to what still holds, and the fixture is not touched.
 
 **Orthographic generation.** Generation seeds the orthographic decoder with the
@@ -112,6 +112,16 @@ that no longer exist:
   probabilities have the recorded dtype. The recorded lengths are no longer asserted:
   every recorded row ended on its first step, which was a fact about those weights.
 
+**The language token.** A phonological row opens with a language token and then ``[BOS]``,
+as an orthographic row does (``docs/decisions/0020``), and the table has three more rows
+and columns for the tokens. The recording's phonological sequences open with ``[BOS]``,
+and its ``phon_vocab_size`` is 36. The fixture's words carry no language, so the token is
+``[--]`` on every row. Each phonological tensor is therefore read from its second
+position, where it lines up with the recording, and the first position is asserted to be
+what it must: ``[--]`` in the ids, never padding, and ``[BOS]`` in the labels. The
+recorded size is read exactly, as the count of feature columns before the three language
+tokens. A generated row is asserted to open with ``[--]`` and then the recorded ``[BOS]``.
+
 **Two differences of form are bridged, not asserted.** The fixture holds phonology as a
 ragged ``list[list[Tensor]]`` of feature indices and the tokenizer returns a
 ``(batch, sequence)`` tensor of row ids; ``canon_features`` reduces both to one form. The
@@ -131,6 +141,7 @@ from pathlib import Path
 import pytest
 import torch
 
+from bridge.core.phonreps import LANGUAGE_TOKENS
 from bridge.domain.datamodels import BridgeInput, ModelConfig, VocabSpec
 from bridge.domain.model import Model
 from bridge.domain.tokenizer.bridge_tokenizer import BridgeTokenizer
@@ -204,21 +215,31 @@ FIELD_OF = {
 }
 
 
-def recorded_field(example: dict, modality: str, field: str) -> torch.Tensor:
-    """The tensor the fixture calls ``<modality>_<field>``, from an input and a target."""
+def fed_field(example: dict, modality: str, field: str) -> torch.Tensor:
+    """The tensor of an input or a target that the fixture's name ``<modality>_<field>``
+    stands for, whole, as the model is fed it."""
     side, name = FIELD_OF[field]
     return getattr(getattr(example[side], modality), name)
 
 
+def recorded_field(example: dict, modality: str, field: str) -> torch.Tensor:
+    """The same tensor where it lines up with the recording: a phonological one from its
+    second position, past the language token the recording does not have."""
+    tensor = fed_field(example, modality, field)
+    return tensor[:, 1:] if modality == "phon" else tensor
+
+
 def phon_targets_of(example: dict) -> torch.Tensor:
-    return example["target"].phon.labels
+    """The labels where they line up with the recording, past the ``[BOS]`` that the
+    language token is scored against."""
+    return example["target"].phon.labels[:, 1:]
 
 
 def run_forward(model: Model, example: dict, pathway: str) -> dict[str, torch.Tensor]:
     parts = {
         f"{modality}_{side}": {
-            f"{modality}_{side}_input": recorded_field(example, modality, f"{side}_input_ids"),
-            f"{modality}_{side}_pad_mask": recorded_field(example, modality, f"{side}_pad_mask"),
+            f"{modality}_{side}_input": fed_field(example, modality, f"{side}_input_ids"),
+            f"{modality}_{side}_pad_mask": fed_field(example, modality, f"{side}_pad_mask"),
         }
         for modality in ("orth", "phon")
         for side in ("enc", "dec")
@@ -279,7 +300,13 @@ def rebuilt(baseline):
     model = Model(
         ModelConfig(
             vocab=VocabSpec(
-                **{k: v for k, v in baseline["vocab"].items() if k in VocabSpec.model_fields},
+                **{
+                    k: v
+                    for k, v in baseline["vocab"].items()
+                    if k in VocabSpec.model_fields and k != "phon_vocab_size"
+                },
+                # The table's, not the recorded 36: the model is built on the live table.
+                phon_vocab_size=tokenizer.get_vocabulary_sizes()["phonological"],
                 orth_language_ids=tokenizer.orth_language_ids,
                 phon_pad_row=tokenizer.phon_pad_row,
                 phon_bos_row=tokenizer.phon_bos_row,
@@ -306,9 +333,10 @@ ROW_FIELD_OF = {
 
 
 def test_vocab_spec_unchanged(baseline, rebuilt):
-    """Superseded in four values; see this module's docstring. The recorded
+    """Superseded in five values; see this module's docstring. The recorded
     ``orth_vocab_size`` is the size before the Spanish characters, which sit after every
-    entry it counted. The three recorded phonological ids are the feature columns of the
+    entry it counted, and the recorded ``phon_vocab_size`` the size before the language
+    tokens, likewise. The three recorded phonological ids are the feature columns of the
     rows the spec holds. Every other recorded value is the tokenizer's, exactly."""
     tokenizer, _, _ = rebuilt
     table = tokenizer.phoneme_tokenizer.phoneme_table
@@ -320,6 +348,11 @@ def test_vocab_spec_unchanged(baseline, rebuilt):
         if key == "orth_vocab_size":
             assert current[key] - len(SPANISH_CHARACTERS) == expected, f"VocabSpec.{key} changed"
             assert tokenizer.char_tokenizer.vocab[expected:] == list(SPANISH_CHARACTERS)
+            continue
+        if key == "phon_vocab_size":
+            assert current[key] - len(LANGUAGE_TOKENS) == expected, f"VocabSpec.{key} changed"
+            columns = [table.feature_of(token) for token in LANGUAGE_TOKENS]
+            assert columns == list(range(expected, current[key]))
             continue
         if key in ROW_FIELD_OF:
             assert key not in current, f"VocabSpec.{key} came back"
@@ -350,8 +383,12 @@ def test_phonological_pad_masks_unchanged(baseline, rebuilt, field):
 def test_phonological_feature_sets_unchanged(baseline, rebuilt, side):
     """The load-bearing one: same features per position, whatever the storage.
 
-    Superseded at three phonemes; see this module's docstring."""
+    Superseded at three phonemes and at the first position; see this module's docstring."""
     tokenizer, example, _ = rebuilt
+    table = tokenizer.phoneme_tokenizer.phoneme_table
+    whole = fed_field(example, "phon", f"{side}_input_ids")
+    assert bool((whole[:, 0] == table.row_index["[--]"]).all())
+    assert not bool(fed_field(example, "phon", f"{side}_pad_mask")[:, 0].any())
     actual = canon_features(recorded_field(example, "phon", f"{side}_input_ids"), tokenizer)
     recorded = baseline["tok"][f"phon_{side}_features"]
     held = sum(position in RECODED for row in recorded for position in row)
@@ -364,6 +401,7 @@ def test_phon_targets_unchanged(baseline, rebuilt):
     are row ids, and the features of each row are compared with the recording."""
     tokenizer, example, _ = rebuilt
     table = tokenizer.phoneme_tokenizer.phoneme_table
+    assert bool((example["target"].phon.labels[:, 0] == table.row_index["[BOS]"]).all())
     labels = phon_targets_of(example)
     pad_feature = baseline["vocab"]["phon_pad_id"]
     # One class per feature column but [PAD], and the [PAD] id throughout an unscored row.
@@ -397,8 +435,9 @@ def test_an_input_without_phonology_generates_on_the_pathway_the_stand_in_served
     assert orthography_only.phon is None
 
     cap = recorded_cap(baseline)
-    result = model.generate(orthography_only, "o2p", max_new_tokens=cap, deterministic=True)
-    both = model.generate(example["input"], "o2p", max_new_tokens=cap, deterministic=True)
+    start = {"phon_start": tokenizer.phon_start([None] * rows), "deterministic": True}
+    result = model.generate(orthography_only, "o2p", max_new_tokens=cap, **start)
+    both = model.generate(example["input"], "o2p", max_new_tokens=cap, **start)
     expected = baseline["generate"]["o2p"]
 
     assert_same_form(result.global_encoding, expected["global_encoding"], "global_encoding")
@@ -442,10 +481,15 @@ def test_gradients_unchanged(baseline, rebuilt):
     assert torch.allclose(recorded, expected(features), atol=GRAD_ATOL, rtol=GRAD_RTOL)
 
     model.zero_grad(set_to_none=True)
-    model.embed_phon_tokens(example["target"].phon.ids).sum().backward()
+    model.embed_phon_tokens(recorded_field(example, "phon", "dec_input_ids")).sum().backward()
     actual = model.phonology_embedding.weight.grad
     model.zero_grad(set_to_none=True)
-    assert torch.allclose(actual, expected(recoded(features)), atol=GRAD_ATOL, rtol=GRAD_RTOL)
+    columns = recorded.shape[0]
+    assert torch.allclose(
+        actual[:columns], expected(recoded(features)), atol=GRAD_ATOL, rtol=GRAD_RTOL
+    )
+    # The columns of the language tokens, which the ids past the first position never hold.
+    assert not bool(actual[columns:].any())
 
 
 def test_the_recorded_position_gradient_has_no_parameter_left_to_reach(baseline, rebuilt):
@@ -458,7 +502,7 @@ def test_the_recorded_position_gradient_has_no_parameter_left_to_reach(baseline,
     phonological embedding is the only parameter an embedding reaches.
     """
     _, example, model = rebuilt
-    ids = example["target"].phon.ids
+    ids = recorded_field(example, "phon", "dec_input_ids")
     rows, width = ids.shape
     recorded = baseline["grads"]["phon_position_embedding"]
     assert recorded.shape == (30, baseline["d_model"])
@@ -489,7 +533,8 @@ def test_forward_logits_have_the_recorded_form(baseline, rebuilt, pathway):
             continue
         words, _, length, _ = want.shape
         rows = tokenizer.phoneme_tokenizer.phoneme_table.num_rows
-        assert actual[key].shape == (words, rows, length), f"{pathway}/{key} shape"
+        # One position longer than the recording: the language token.
+        assert actual[key].shape == (words, rows, length + 1), f"{pathway}/{key} shape"
         assert actual[key].dtype == want.dtype, f"{pathway}/{key} dtype"
         totals = actual[key].exp().sum(dim=1)
         assert torch.allclose(totals, torch.ones_like(totals), atol=1e-5), f"{pathway}/{key}"
@@ -511,7 +556,12 @@ def test_generation_fills_the_recorded_fields(baseline, rebuilt, pathway):
     # The words carry no language, so orthography starts unspecified.
     start = tokenizer.orth_start([None] * words)
     result = model.generate(
-        example["input"], pathway, max_new_tokens=cap, orth_start=start, deterministic=True
+        example["input"],
+        pathway,
+        max_new_tokens=cap,
+        orth_start=start,
+        phon_start=tokenizer.phon_start([None] * words),
+        deterministic=True,
     )
     expected = baseline["generate"][pathway]
     vocab = baseline["vocab"]
@@ -546,7 +596,8 @@ def test_generation_fills_the_recorded_fields(baseline, rebuilt, pathway):
         table = tokenizer.phoneme_tokenizer.phoneme_table
         assert result.phon_tokens is not None and result.phon_probs is not None
         assert result.phon_tokens.shape[0] == len(result.phon_probs) == words
-        assert canon_features(result.phon_tokens[:, :1], tokenizer) == [[bos]] * words
+        unspecified = (table.feature_of("[--]"),)
+        assert canon_features(result.phon_tokens[:, :2], tokenizer) == [[unspecified, bos]] * words
         assert int(result.phon_tokens.min()) >= 0
         assert int(result.phon_tokens.max()) < table.num_rows
         steps = [step for row in result.phon_probs for step in row]

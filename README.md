@@ -167,7 +167,7 @@ Three mistakes fail where they are made:
 
 ### Generating
 
-`Model.generate` reads a `BridgeInput` and nothing else. Every call needs `max_new_tokens`, the most tokens to write, and a call without it raises `TypeError`. A pathway that writes orthography also needs `orth_start`, which names the language its output starts in. Omitting that raises `ValueError`.
+`Model.generate` reads a `BridgeInput` and nothing else. Every call needs `max_new_tokens`, the most tokens to write, and a call without it raises `TypeError`. A pathway that writes orthography also needs `orth_start`, which names the language its output starts in, and one that writes phonology needs `phon_start`. Omitting the one a pathway needs raises `ValueError`.
 
 ```python
 from bridge import BridgeTokenizer, Model, ModelConfig, VocabSpec
@@ -176,8 +176,11 @@ tok = BridgeTokenizer()
 model = Model(ModelConfig(d_model=64, nhead=2, vocab=VocabSpec.from_tokenizer(tok)))
 inputs = tok.encode_input(["cat", "the word is gato"], ["EN", "EN EN EN ES"])
 
-# o2p writes phonology, so the input is all it needs.
-spoken = model.generate(inputs, "o2p", max_new_tokens=30, deterministic=True)
+# o2p writes phonology. phon_start takes one code per row, the language each row is
+# spoken in.
+spoken = model.generate(
+    inputs, "o2p", max_new_tokens=30, phon_start=tok.phon_start(["EN", "EN"]), deterministic=True
+)
 
 # o2o writes orthography. orth_start takes one code per row: here the first row is
 # written starting in Spanish and the second starting in English.
@@ -196,7 +199,7 @@ written.orth_tokens.shape[1] <= 2 + 30
 finished = (written.orth_tokens == model.model_config.vocab.orth_eos_id).any(dim=1)
 ```
 
-`orth_start` names the language of the first word only. A later change of language is the decoder's to emit, as a language token in its output.
+`orth_start` and `phon_start` name the language of the first word only. A later change of language is the decoder's to emit, as a language token in its output.
 
 Both modalities come back in one form. `orth_tokens` and `phon_tokens` are `(batch, sequence)` ids, the start included: character ids, and phoneme row ids. `tok.phoneme_tokenizer.decode(spoken.phon_tokens.tolist())` gives the phonemes by name. `orth_probs` and `phon_probs` hold the distribution each token was chosen from.
 
@@ -204,12 +207,12 @@ Both modalities come back in one form. `orth_tokens` and `phon_tokens` are `(bat
 
 `max_new_tokens` is keyword-only and required. It has no default, because the model holds no maximum length to fall back on. It must be a positive `int`.
 
-It counts the tokens written after the start of each sequence. The start is `[LANG, BOS]` for orthography and `[BOS]` for phonology. A sequence stops at `[EOS]` or at the cap, whichever comes first. On `op2op` the one cap applies to each modality written.
+It counts the tokens written after the start of each sequence. The start is `[LANG, BOS]` in both modalities. A sequence stops at `[EOS]` or at the cap, whichever comes first. On `op2op` the one cap applies to each modality written.
 
 | what is written | tokens it takes |
 |---|---|
 | orthography of `n` characters, spaces included | `n + 1`, the last being `[EOS]`, plus one for each change of language |
-| phonology | one for each phoneme, one for each gap between words, and one for `[EOS]` |
+| phonology | one for each phoneme, one for each gap between words, and one for `[EOS]`, plus one for each change of language |
 
 So `"the word is gato"`, 16 characters with one change of language, takes 18. Set the cap to the longest output you expect, with a little room.
 
@@ -225,8 +228,8 @@ Both are `torch.long` and only naming separates them. Every phonological id a ca
 
 | space | range | indexes | where it appears |
 |---|---|---|---|
-| **row** | 0–97 | *which phoneme*, a row of the feature table | the phonological `ids` and `labels` of an input and of a target, `GenerationOutput.phon_tokens`, `VocabSpec.phon_*_row`, `Model.embed_phon_tokens`, `PhonemeTokenizer.decode` |
-| **feature** | 0–35 | *which phonetic feature*, a column | what `PhonemeTable.features_of(row)` returns, and the rows of the model's phonological embedding |
+| **row** | 0–100 | *which phoneme*, a row of the feature table | the phonological `ids` and `labels` of an input and of a target, `GenerationOutput.phon_tokens`, `VocabSpec.phon_*_row`, `Model.embed_phon_tokens`, `PhonemeTokenizer.decode` |
+| **feature** | 0–38 | *which phonetic feature*, a column | what `PhonemeTable.features_of(row)` returns, and the rows of the model's phonological embedding |
 
 ```python
 from bridge import load_phoneme_table
@@ -267,14 +270,15 @@ tok.decode_with_languages(mixed.orth.ids.tolist())
 
 Phonology looks each word up in its own language's lexicon, by its position in the row. A word missing from that lexicon has no pronunciation, whichever other lexicon holds it. `encode_input` then returns an input whose `phon` is `None`, and `encode_target` returns `None`.
 
-Orthography opens a row with its first word's language token (`"--"`, `"EN"`, or `"ES"`) and `[BOS]`. A language token appears again only where the language changes, directly before that word's first character:
+Both modalities open a row with its first word's language token (`"--"`, `"EN"`, or `"ES"`) and `[BOS]`. A language token appears again only where the language changes, directly before that word's first character or phoneme:
 
 ```text
 the word is gato        EN EN EN ES
 [EN] [BOS] t h e _ w o r d _ i s _ [ES] g a t o [EOS]
+[EN] [BOS] DH AH0 [SPC] W ER1 D [SPC] IH1 Z [SPC] [ES] G AA0 T AO0 [EOS]
 ```
 
-An input in one language is therefore laid out as `[LANG, BOS, …chars, EOS, PAD, …]`. A call with no `languages` leaves every row unspecified: the `"--"` token, and English pronunciations.
+An input in one language is therefore laid out as `[LANG, BOS, …chars, EOS, PAD, …]`, and the same with phonemes. A call with no `languages` leaves every row unspecified: the `"--"` token, and English pronunciations.
 
 ### Characters
 
@@ -401,7 +405,8 @@ for epoch in range(pipeline.start_epoch, 3):
 # Generation reads an input and nothing else. The tokenizer builds on the process device,
 # so the input is moved to wherever the model is.
 inputs = tokenizer.encode_input(["cat", "gato"], ["EN", "ES"]).to(model.device)
-output = model.generate(inputs, "o2p", max_new_tokens=30, deterministic=True)
+start = tokenizer.phon_start(["EN", "ES"]).to(model.device)
+output = model.generate(inputs, "o2p", max_new_tokens=30, phon_start=start, deterministic=True)
 ```
 
 Each event's `metrics` also carry `input` and `target`, the strings of the rows the step covered.
@@ -413,7 +418,7 @@ Each event's `metrics` also carry `input` and `target`, the strings of the rows 
 
 ## Phonological representations
 
-Phonemes are encoded against the feature table at [`bridge/core/phonreps.csv`](bridge/core/phonreps.csv) (31 distinctive features) augmented with 5 special tokens (`[BOS]`, `[EOS]`, `[UNK]`, `[SPC]`, `[PAD]`). A phoneme's embedding is the mean of its active feature embeddings, never a free parameter of its own, so phonemes sharing features share embedding mass. The table holds 93 phonemes: the ARPAbet set, and seven Spanish sounds ARPAbet lacks, such as the trill of "perro" and the "ñ" of "niño". Every word of both bundled lexicons encodes without `[UNK]`. Pronunciations are looked up from the bundled lexicons. A word no lexicon holds has no phonology: its input carries `phon=None`, and it cannot be a target.
+Phonemes are encoded against the feature table at [`bridge/core/phonreps.csv`](bridge/core/phonreps.csv) (31 distinctive features) augmented with 5 special tokens (`[BOS]`, `[EOS]`, `[UNK]`, `[SPC]`, `[PAD]`) and 3 language tokens (`[--]`, `[EN]`, `[ES]`). A phoneme's embedding is the mean of its active feature embeddings, never a free parameter of its own, so phonemes sharing features share embedding mass. The table holds 93 phonemes: the ARPAbet set, and seven Spanish sounds ARPAbet lacks, such as the trill of "perro" and the "ñ" of "niño". Every word of both bundled lexicons encodes without `[UNK]`. Pronunciations are looked up from the bundled lexicons. A word no lexicon holds has no phonology: its input carries `phon=None`, and it cannot be a target.
 
 The decoder writes a phoneme through the same features. It scores the 31 features, a phoneme's score is the sum of the scores of the features it has, and one choice is made among the table's phonemes, so it writes only real phonemes. A separate choice says whether a phoneme comes next at all, or the end of the row or a gap between words. [`docs/architecture.md`](docs/architecture.md) has the detail.
 

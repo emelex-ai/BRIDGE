@@ -44,7 +44,7 @@ from bridge.domain.model import Model  # noqa: E402
 
 DATA = "tests/domain/model/data/data.csv"
 SIZES = [int(s) for s in os.environ.get("BENCH_SIZES", "32,256,1024").split(",")]
-# The most phonemes one timed generate call may write after [BOS].
+# The most tokens one timed generate call may write after its start.
 GENERATE_CAP = 29
 
 
@@ -100,6 +100,9 @@ def measure(dataset, tokenizer, model, optimizer, vocab, size: int) -> dict[str,
 
     inputs = dataset[batch_slice].input
     phon = dataset[batch_slice].target.phon
+    phon_start = tokenizer.phon_start(
+        [example.target_languages[0] for example in dataset.examples[batch_slice]]
+    )
     ragged = ragged_features(phon.ids, tokenizer)
 
     def encode() -> None:
@@ -128,7 +131,13 @@ def measure(dataset, tokenizer, model, optimizer, vocab, size: int) -> dict[str,
         "encode": bench(encode, n=10, warm=2),
         "step": bench(train_step, n=10, warm=3),
         "generate": bench(
-            lambda: model.generate(inputs, "o2p", max_new_tokens=GENERATE_CAP, deterministic=True),
+            lambda: model.generate(
+                inputs,
+                "o2p",
+                max_new_tokens=GENERATE_CAP,
+                phon_start=phon_start,
+                deterministic=True,
+            ),
             n=5,
             warm=2,
         ),

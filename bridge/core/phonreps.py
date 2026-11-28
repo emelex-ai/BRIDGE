@@ -24,14 +24,26 @@ _PHONREPS_CSV_RELATIVE = "bridge/core/phonreps.csv"
 # Order is part of the row-id contract. See PhonemeTable.
 SPECIAL_TOKENS: tuple[str, ...] = ("[BOS]", "[EOS]", "[UNK]", "[SPC]", "[PAD]")
 
-# The special tokens hold rows 86 to 90, after the first 86 rows of phonreps.csv and before
-# every later one, so a phoneme appended to the csv takes a new row id and moves none.
-# Row ids are held outside this module: in batches a caller keeps, and as literals in tests.
-_FIRST_SPECIAL_ROW = 86
+# One token for each language code of `bridge/domain/tokenizer/languages.py`, `--` first.
+# A phonological row opens with its first word's, and holds one again where the language
+# changes.
+LANGUAGE_TOKENS: tuple[str, ...] = ("[--]", "[EN]", "[ES]")
 
-# The special tokens a label can hold, so the ones the decoder chooses between beside "a
-# phoneme". `[BOS]` only opens a row, and `[PAD]` marks a position that is not scored.
-PREDICTED_SPECIAL_TOKENS: tuple[str, ...] = ("[EOS]", "[UNK]", "[SPC]")
+# The special tokens hold rows 86 to 90 and the language tokens rows 98 to 100, each block
+# at the row that was next when it was added. A phoneme appended to the csv therefore takes
+# a new row id and moves none. Row ids are held outside this module: in batches a caller
+# keeps, and as literals in tests.
+_FIRST_SPECIAL_ROW = 86
+_FIRST_LANGUAGE_ROW = 98
+
+# The tokens other than a phoneme that a label can hold, so the ones the decoder chooses
+# between beside "a phoneme". `[--]` only opens a row, and `[PAD]` marks a position that
+# is not scored.
+PREDICTED_SPECIAL_TOKENS: tuple[str, ...] = ("[EOS]", "[UNK]", "[SPC]", "[BOS]", "[EN]", "[ES]")
+
+
+# Every row that is not a phoneme, in the order of their feature columns.
+_NOT_PHONEMES = (*SPECIAL_TOKENS, *LANGUAGE_TOKENS)
 
 
 def row_normalize(multihot: torch.Tensor) -> torch.Tensor:
@@ -60,8 +72,7 @@ class PhonemeTable:
     ``multihot[r, f]`` is 1 when phoneme ``r`` has feature ``f``, the bridge between them.
 
     Row order is the contract that lets the tokenizer and the model agree without talking
-    to each other: the first 86 rows of ``phonreps.csv``, then :data:`SPECIAL_TOKENS`, then
-    the rest of the csv. Defined here and nowhere else.
+    to each other. :func:`row_names` defines it, and nothing else does.
 
     A phoneme's embedding is the mean of its active features' embeddings, which is linear
     in the embedding weight, so ``row_normalize(multihot) @ W`` yields *every* phoneme's
@@ -108,8 +119,8 @@ class PhonemeTable:
 
     @property
     def phonemes(self) -> list[str]:
-        """The real phonemes, in table order, excluding special tokens."""
-        return [name for name in self.row_index if name not in SPECIAL_TOKENS]
+        """The real phonemes, in table order, excluding special and language tokens."""
+        return [name for name in self.row_index if name not in _NOT_PHONEMES]
 
     @functools.cached_property
     def output_slot(self) -> torch.Tensor:
@@ -130,20 +141,37 @@ class PhonemeTable:
         """Row id for ``phoneme``, falling back to ``[UNK]`` for unknown phonemes."""
         return self.row_index.get(phoneme, self.row_index["[UNK]"])
 
-    def feature_of(self, special_token: str) -> int:
-        """Feature-space id of a special token: its dedicated column after ``base_dim``."""
-        return self.base_dim + SPECIAL_TOKENS.index(special_token)
+    def feature_of(self, token: str) -> int:
+        """Feature-space id of a special or language token: its own column after
+        ``base_dim``."""
+        return self.base_dim + _NOT_PHONEMES.index(token)
 
     def features_of(self, row: int) -> torch.Tensor:
         """Active feature indices of one row, the inverse of the multi-hot encoding."""
         return torch.nonzero(self.multihot[row]).flatten()
 
 
+def row_names(phonemes: list[str]) -> list[str]:
+    """The name of every table row, in row order, from the csv's phonemes in csv order.
+
+    The csv's phonemes keep their order, with :data:`SPECIAL_TOKENS` and then
+    :data:`LANGUAGE_TOKENS` each let in at a fixed row.
+    """
+    split = _FIRST_LANGUAGE_ROW - len(SPECIAL_TOKENS)
+    return [
+        *phonemes[:_FIRST_SPECIAL_ROW],
+        *SPECIAL_TOKENS,
+        *phonemes[_FIRST_SPECIAL_ROW:split],
+        *LANGUAGE_TOKENS,
+        *phonemes[split:],
+    ]
+
+
 def load_phoneme_table(device: torch.device | str = "cpu") -> PhonemeTable:
     """Build the phoneme -> feature multi-hot table from ``phonreps.csv``.
 
-    Special tokens occupy one dedicated feature each, appended after the phonetic
-    features.
+    Special tokens and language tokens occupy one dedicated feature each, appended after
+    the phonetic features.
 
     Cached per device: the CSV is immutable configuration and every tokenizer and model
     wants the same table. The returned table is therefore shared, so treat it as read-only.
@@ -159,19 +187,15 @@ def _load_phoneme_table(device: torch.device) -> PhonemeTable:
     features = torch.tensor(dataframe.values, dtype=torch.float, device=device)
 
     phonemes = list(dataframe.index)
-    names = [
-        *phonemes[:_FIRST_SPECIAL_ROW],
-        *SPECIAL_TOKENS,
-        *phonemes[_FIRST_SPECIAL_ROW:],
-    ]
+    names = row_names(phonemes)
     row_index = {name: row for row, name in enumerate(names)}
 
     base_dim = features.shape[1]
     multihot = torch.zeros(
-        (len(names), base_dim + len(SPECIAL_TOKENS)), dtype=torch.float, device=device
+        (len(names), base_dim + len(_NOT_PHONEMES)), dtype=torch.float, device=device
     )
     multihot[[row_index[phoneme] for phoneme in phonemes], :base_dim] = features
-    for offset, token in enumerate(SPECIAL_TOKENS):
+    for offset, token in enumerate(_NOT_PHONEMES):
         multihot[row_index[token], base_dim + offset] = 1.0
 
     return PhonemeTable(multihot=multihot, row_index=row_index, base_dim=base_dim)

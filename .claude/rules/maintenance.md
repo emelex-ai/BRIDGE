@@ -67,6 +67,11 @@ Since 2026-11-27 it also checks what the two phonological readers of `docs/decis
 
 Each was verified to fail on a planted defect in a copy of the tree: a width of 97 in the flow, and the labels listed with a feature axis. So was the recorded parameter count, with 167 tensors planted.
 
+Since 2026-11-27 it also checks what the phonological language token of `docs/decisions/0020` wrote down:
+
+- The map's count of language-token columns, and the rows it gives the language tokens, against the live table.
+- The call the map writes out for `Model.generate` now carries `phon_start`, which the signature check above already holds it to.
+
 `tests/test_diagram.py` does the same for `BRIDGE-Models.drawio`, the public architecture
 figure, as of 2026-11-07. It checks one page per pathway; block opacity against which modules
 each pathway actually fires, measured by forward hooks; the label of the block fed to the
@@ -120,6 +125,8 @@ general instruction to keep things updated.
   built from its features; the test catches the output's width, not the section's reasons
 - a row of `phonreps.csv` is recoded; the tests catch the two tables, not the sentence
   beside each that says why
+- a language is added, which adds a token to the orthographic vocabulary and a row and a
+  column to the phoneme table, and a kind to what the phonological decoder chooses between
 - a phoneme is added to `phonreps.csv`; the test catches its row and its features, not the
   sound, the example words or the reason given for its row
 - a dataset column is added or removed, or what a missing column means changes; the README's

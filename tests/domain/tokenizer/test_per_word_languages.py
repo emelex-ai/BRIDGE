@@ -2,7 +2,8 @@
 
 Orthography opens a row with its first word's language token and writes a language token
 again only where the language changes, directly before that word's first character.
-Phonology has no language token; it looks each word up in its own language's lexicon.
+Phonology is laid out the same way, in phoneme rows, with the token directly before that
+word's first phoneme, and it looks each word up in its own language's lexicon.
 
 Each test names its oracle. Three kinds are used:
 
@@ -36,9 +37,11 @@ from bridge.domain.tokenizer.languages import per_row_languages, per_word_langua
 HOMOGRAPHS = ["no", "me", "la", "con", "sin", "son"]
 
 # Phoneme rows read from the lexicon files and phonreps.csv: "no" is N OW1 in English and
-# N AO1 in Spanish, "me" is M IY1 and M EH1. 86, 87 and 89 are [BOS], [EOS] and [SPC].
-NO_ME_SPANISH = [86, 69, 22, 89, 68, 27, 87]
-NO_ME_ENGLISH = [86, 69, 33, 89, 68, 32, 87]
+# N AO1 in Spanish, "me" is M IY1 and M EH1. 86, 87 and 89 are [BOS], [EOS] and [SPC], and
+# 98, 99 and 100 are [--], [EN] and [ES].
+NO_ME_SPANISH = [100, 86, 69, 22, 89, 68, 27, 87]
+NO_ME_ENGLISH = [99, 86, 69, 33, 89, 68, 32, 87]
+NO_ME_UNSPECIFIED = [98, 86, 69, 33, 89, 68, 32, 87]
 
 
 @pytest.fixture(scope="module")
@@ -66,14 +69,21 @@ def expected_layout(text: str, languages: list[str]) -> list[str]:
     return [*row, "[EOS]"]
 
 
+def phoneme_names(tok, ids):
+    return [list(tok.phoneme_tokenizer.phoneme_table.row_index)[int(i)] for i in ids]
+
+
 def expected_phonemes(tok, text: str, languages: list[str]) -> list[int]:
-    """The input rows of a phrase, each word read straight out of its language's lexicon."""
+    """The input rows of a phrase, each word read straight out of its language's lexicon,
+    behind the first word's language token and with a token at each change."""
     lexicon = tok.phoneme_tokenizer.pronunciation_dict
     table = tok.phoneme_tokenizer.phoneme_table
-    rows = [table.row_index["[BOS]"]]
+    rows = [table.row_index[f"[{languages[0]}]"], table.row_index["[BOS]"]]
     for i, (word, language) in enumerate(zip(text.split(), languages, strict=True)):
         if i:
             rows.append(table.row_index["[SPC]"])
+            if language != languages[i - 1]:
+                rows.append(table.row_index[f"[{language}]"])
         rows.extend(table.row_of(p) for p in lexicon[word][language.lower()][0])
     return [*rows, table.row_index["[EOS]"]]
 
@@ -139,6 +149,73 @@ def test_a_language_token_appears_only_where_the_language_changes(tok, text, lan
     assert names(tok, target.labels[0]) == expected[1:]
 
 
+def test_a_mixed_row_of_phonemes_is_laid_out_token_for_token(tok):
+    """Oracle: hand-written, each word's phonemes read off its own lexicon file. The
+    layout orthography has, in phoneme rows.
+
+    The switch sits after the ``[SPC]`` and directly before ``G``. Decoding leaves the
+    language tokens out, so only a literal layout pins where one goes.
+    """
+    texts, languages = ["the word is gato"], ["EN EN EN ES"]
+    source = tok.encode_input(texts, languages).phon
+    target = tok.encode_target(texts, languages).phon
+    expected = "[EN] [BOS] DH AH0 [SPC] W ER1 D [SPC] IH1 Z [SPC] [ES] G AA0 T AO0 [EOS]".split()
+    assert phoneme_names(tok, source.ids[0]) == expected
+    assert phoneme_names(tok, target.ids[0]) == expected[:-1]
+    # The switch is a label like any phoneme: the [SPC] before it is scored against it.
+    assert phoneme_names(tok, target.labels[0]) == expected[1:]
+    assert not source.pad_mask.any()
+    assert not target.pad_mask.any()
+    # What a decoder writes after its start to finish this row, which is what a caller
+    # sizes ``max_new_tokens`` by: 11 phonemes, 3 gaps, 1 change of language and [EOS].
+    assert len(expected) - 2 == 11 + 3 + 1 + 1
+
+
+NO, ME = {"EN": ["N", "OW1"], "ES": ["N", "AO1"]}, {"EN": ["M", "IY1"], "ES": ["M", "EH1"]}
+
+
+@pytest.mark.parametrize(
+    ("text", "languages", "expected"),
+    [
+        # A switch and a switch back each get a token.
+        (
+            "no me no",
+            "ES EN ES",
+            ["[ES]", "[BOS]", *NO["ES"], "[SPC]", "[EN]", *ME["EN"], "[SPC]", "[ES]", *NO["ES"]],
+        ),
+        # Two words in a row in one language share the token that opened them.
+        (
+            "no me no",
+            "ES ES EN",
+            ["[ES]", "[BOS]", *NO["ES"], "[SPC]", *ME["ES"], "[SPC]", "[EN]", *NO["EN"]],
+        ),
+        (
+            "no me no",
+            "EN ES ES",
+            ["[EN]", "[BOS]", *NO["EN"], "[SPC]", "[ES]", *ME["ES"], "[SPC]", *NO["ES"]],
+        ),
+        # However much whitespace parts two words, it is one [SPC], and the token follows it.
+        ("no  me", "ES EN", ["[ES]", "[BOS]", *NO["ES"], "[SPC]", "[EN]", *ME["EN"]]),
+        (" no\tme ", "EN ES", ["[EN]", "[BOS]", *NO["EN"], "[SPC]", "[ES]", *ME["ES"]]),
+        # One language, however it is spelled, is one token.
+        ("no me", "ES", ["[ES]", "[BOS]", *NO["ES"], "[SPC]", *ME["ES"]]),
+        ("no me", "ES ES", ["[ES]", "[BOS]", *NO["ES"], "[SPC]", *ME["ES"]]),
+        # No language is its own token, over the English lexicon.
+        ("no me", None, ["[--]", "[BOS]", *NO["EN"], "[SPC]", *ME["EN"]]),
+    ],
+)
+def test_a_phonological_language_token_appears_only_where_the_language_changes(
+    tok, text, languages, expected
+):
+    """Oracle: hand-written layouts, one per rule of where a token goes. ``expected`` is
+    what the decoder is fed, and ``[EOS]`` closes it."""
+    source = tok.phoneme_tokenizer.encode_input([text], [languages])
+    target = tok.phoneme_tokenizer.encode_target([text], [languages])
+    assert phoneme_names(tok, source.ids[0]) == [*expected, "[EOS]"]
+    assert phoneme_names(tok, target.ids[0]) == expected
+    assert phoneme_names(tok, target.labels[0]) == [*expected[1:], "[EOS]"]
+
+
 @pytest.mark.parametrize(("text", "languages"), MIXED_ROWS)
 def test_every_pattern_matches_the_reference_layout_and_lexicon(tok, text, languages):
     """Oracle: independent reference, for both modalities, over every pattern.
@@ -162,8 +239,9 @@ def test_every_pattern_matches_the_reference_layout_and_lexicon(tok, text, langu
 def test_a_spanish_phrase_gets_spanish_phonemes(tok):
     """Oracle: hand-written rows. The regression for a phrase tagged ES read as English.
 
-    The English rows are asserted too, as the control: the two differ at positions 2 and
-    5, so the Spanish assertion cannot pass on a tokenizer that ignores the tag.
+    The English rows are asserted too, as the control: past the language token the two
+    differ at positions 3 and 6, the vowels, so the Spanish assertion cannot pass on a
+    tokenizer that reads the tag for the token alone.
     """
     assert tok.encode_input(["no me"], ["ES"]).phon.ids.tolist() == [NO_ME_SPANISH]
     assert tok.encode_input(["no me"], ["EN"]).phon.ids.tolist() == [NO_ME_ENGLISH]
@@ -181,34 +259,36 @@ def test_capitals_are_kept_in_orthography_and_ignored_by_the_lexicon(tok):
 
 @pytest.mark.parametrize("text", ["no  me", "no\tme ", " no me", "no\u00a0me"])
 def test_phonology_reads_the_same_words_whatever_separates_them(tok, text):
-    """Oracle: hand-written rows. Spanish "no", ``[SPC]``, English "me", for every spacing.
+    """Oracle: hand-written rows. Spanish "no", ``[SPC]``, ``[EN]``, English "me", for
+    every spacing.
 
     The spacings are the ones the layout test above pins for orthography, so the two
     tokenizers are held to the same word boundaries from both sides.
     """
     out = tok.encode_input([text], ["ES EN"]).phon
-    assert out.ids.tolist() == [[86, 69, 22, 89, 68, 32, 87]]
+    assert out.ids.tolist() == [[100, 86, 69, 22, 89, 99, 68, 32, 87]]
 
 
 def test_each_word_is_read_in_its_own_language_by_position(tok):
     """Oracle: hand-written rows. One spelling, two languages, in one row.
 
-    "no no" tagged ``EN ES`` holds the English "no" then the Spanish one. A lookup keyed by
-    the string can give both words only one language.
+    "no no" tagged ``EN ES`` holds the English "no" then the Spanish one, behind its
+    ``[ES]``. A lookup keyed by the string can give both words only one language.
     """
     out = tok.encode_input(["no no"], ["EN ES"]).phon
-    assert out.ids.tolist() == [[86, 69, 33, 89, 69, 22, 87]]
+    assert out.ids.tolist() == [[99, 86, 69, 33, 89, 100, 69, 22, 87]]
 
 
 def test_no_language_gives_the_unspecified_token_and_english_phonemes(tok):
-    """Oracle: hand-written. A direct call with no language is ``--`` over English."""
+    """Oracle: hand-written. A direct call with no language is ``--`` over English, in
+    both modalities."""
     for languages in (None, [None], ["--"]):
         out = tok.encode_input(["no me"], languages)
         assert names(tok, out.orth.ids[0]) == ["--", "[BOS]", *"no me", "[EOS]"]
-        assert out.phon.ids.tolist() == [NO_ME_ENGLISH]
+        assert out.phon.ids.tolist() == [NO_ME_UNSPECIFIED]
         target = tok.encode_target(["no me"], languages)
         assert names(tok, target.orth.ids[0]) == ["--", "[BOS]", *"no me"]
-        assert target.phon.ids.tolist() == [NO_ME_ENGLISH[:-1]]
+        assert target.phon.ids.tolist() == [NO_ME_UNSPECIFIED[:-1]]
 
 
 def test_a_word_missing_from_its_language_is_not_given_english_phonemes(tok):
@@ -256,15 +336,22 @@ def test_a_word_missing_from_english_is_not_given_spanish_phonemes(tok):
 
 
 def test_a_target_opens_with_its_first_words_language(tok):
-    """Oracle: hand-written. What the decoder is fed first is ``[first word's LANG, BOS]``,
-    and ``orth_start`` gives exactly those two ids for the same languages."""
-    target = tok.encode_target(["no me", "no me", "no me"], ["ES EN", "EN ES", None]).orth
-    assert [names(tok, row[:2]) for row in target.ids] == [
+    """Oracle: hand-written. What a decoder is fed first is ``[first word's LANG, BOS]``,
+    and ``orth_start`` and ``phon_start`` give exactly those two ids for the same
+    languages."""
+    target = tok.encode_target(["no me", "no me", "no me"], ["ES EN", "EN ES", None])
+    assert [names(tok, row[:2]) for row in target.orth.ids] == [
         ["ES", "[BOS]"],
         ["EN", "[BOS]"],
         ["--", "[BOS]"],
     ]
-    assert torch.equal(tok.orth_start(["ES", "EN", None]), target.ids[:, :2])
+    assert torch.equal(tok.orth_start(["ES", "EN", None]), target.orth.ids[:, :2])
+    assert [phoneme_names(tok, row[:2]) for row in target.phon.ids] == [
+        ["[ES]", "[BOS]"],
+        ["[EN]", "[BOS]"],
+        ["[--]", "[BOS]"],
+    ]
+    assert torch.equal(tok.phon_start(["ES", "EN", None]), target.phon.ids[:, :2])
 
 
 def unpadded(inputs, target, row: int) -> dict[str, torch.Tensor]:
@@ -462,6 +549,7 @@ def test_an_unsupported_code_raises_the_same_error_everywhere(tok):
         "wrong count too": lambda: tok.encode_target(["no me no"], ["FR EN"]),
         "batch": lambda: tok.encode_input(["no", "me"], ["ES", "FR"]),
         "start": lambda: tok.orth_start(["ES", "FR"]),
+        "phonological start": lambda: tok.phon_start(["ES", "FR"]),
         "characters, input": lambda: chars.encode_input(["no me"], ["FR"]),
         "characters, target": lambda: chars.encode_target(["no me"], ["FR"]),
         "phonemes, input": lambda: phonemes.encode_input(["no me"], ["FR"]),

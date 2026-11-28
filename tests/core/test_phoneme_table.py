@@ -13,11 +13,14 @@ import pandas as pd
 import torch
 
 from bridge.core.phonreps import (
+    LANGUAGE_TOKENS,
     PREDICTED_SPECIAL_TOKENS,
     SPECIAL_TOKENS,
     load_phoneme_table,
+    row_names,
     row_normalize,
 )
+from bridge.domain.tokenizer.languages import SUPPORTED_LANGUAGES, UNSPECIFIED
 from bridge.utils import get_project_root
 
 
@@ -27,11 +30,13 @@ def phonreps_csv() -> pd.DataFrame:
     return pd.read_csv(path).set_index("phone")
 
 
-def test_row_order_is_the_first_86_csv_rows_then_special_tokens_then_the_rest():
-    """The special tokens are written out as literals, with the ids other tests hold.
+def test_row_order_is_the_csv_order_with_the_special_and_language_tokens_at_fixed_rows():
+    """The special and language tokens are written out as literals, with the ids other
+    tests hold.
 
-    Deriving them from the loader's own constant would agree with any placement. A phoneme
-    appended to the csv lands after row 90 and moves no id below it.
+    Deriving them from the loader's own constants would agree with any placement. The
+    language tokens took the rows that were next when they were added, so no row id below
+    98 moved. A phoneme appended to the csv lands after row 100 and moves no id below it.
     """
     csv = phonreps_csv()
     table = load_phoneme_table()
@@ -41,11 +46,36 @@ def test_row_order_is_the_first_86_csv_rows_then_special_tokens_then_the_rest():
 
     assert [table.row_index[token] for token in SPECIAL_TOKENS] == [86, 87, 88, 89, 90]
 
-    for index, phoneme in enumerate(csv.index[86:]):
+    for index, phoneme in enumerate(csv.index[86:93]):
         assert table.row_index[phoneme] == 91 + index
 
-    assert table.num_rows == len(csv.index) + len(SPECIAL_TOKENS)
+    assert [table.row_index[token] for token in ("[--]", "[EN]", "[ES]")] == [98, 99, 100]
+
+    for index, phoneme in enumerate(csv.index[93:]):
+        assert table.row_index[phoneme] == 101 + index
+
+    assert table.num_rows == len(csv.index) + len(SPECIAL_TOKENS) + len(LANGUAGE_TOKENS)
+    assert tuple(table.multihot.shape) == (101, 39)
     assert list(table.row_index.values()) == list(range(table.num_rows))
+
+
+def test_a_phoneme_appended_to_the_csv_takes_the_next_row_and_moves_none():
+    """Oracle: the layout rule, run on a csv one phoneme longer than the shipped one. The
+    shipped csv ends where the language tokens begin, so the test above cannot see this."""
+    shipped = list(phonreps_csv().index)
+    now, grown = row_names(shipped), row_names([*shipped, "NEW"])
+
+    assert now == list(load_phoneme_table().row_index)
+    assert grown[: len(now)] == now
+    assert grown[len(now) :] == ["NEW"]
+
+
+def test_the_language_tokens_are_the_language_codes_in_brackets():
+    """Oracle: ``languages.py``, which owns the codes. The phoneme tokenizer builds a
+    token's name from a word's code, so a code with no token of that name could not be
+    encoded. ``--`` comes first, as in the orthographic vocabulary."""
+    assert LANGUAGE_TOKENS == tuple(f"[{code}]" for code in (UNSPECIFIED, *SUPPORTED_LANGUAGES))
+    assert LANGUAGE_TOKENS == ("[--]", "[EN]", "[ES]")
 
 
 def test_phoneme_rows_reproduce_the_feature_table():
@@ -205,34 +235,39 @@ def test_the_two_palatal_symbols_are_told_apart_by_spelling():
     assert all(re.search(r"y|hi[aeo]", word) for word in with_ll)
 
 
-def test_special_tokens_occupy_the_documented_columns():
+def test_special_and_language_tokens_occupy_the_documented_columns():
     """The column layout, written out independently of the code that derives it.
 
-    Three places slice against this order: the tokenizer drops the last column to build
-    loss targets, the decoder head is sized ``vocab_size - 1`` to match, and
-    ``phon_metrics`` slices the trailing specials. Deriving the expectation from
-    ``SPECIAL_TOKENS`` would make this test agree with any reordering.
+    A column is a row of the model's phonological embedding, so the order decides which
+    weights a token reads. Deriving the expectation from ``SPECIAL_TOKENS`` and
+    ``LANGUAGE_TOKENS`` would make this test agree with any reordering.
     """
     table = load_phoneme_table()
-    for offset, token in enumerate(["[BOS]", "[EOS]", "[UNK]", "[SPC]", "[PAD]"]):
-        column = table.base_dim + offset
+    assert table.base_dim == 31
+    documented = ["[BOS]", "[EOS]", "[UNK]", "[SPC]", "[PAD]", "[--]", "[EN]", "[ES]"]
+    for offset, token in enumerate(documented):
+        column = 31 + offset
         assert table.feature_of(token) == column, token
         row = table.multihot[table.row_index[token]]
         assert row.sum() == 1 and row[column] == 1, token
-    assert table.feature_of("[PAD]") == table.vocab_size - 1
+    assert table.feature_of("[ES]") == table.vocab_size - 1 == 38
 
 
 def test_output_slot_places_the_phonemes_then_the_predicted_special_tokens():
     """Oracle: the layout written out by hand. The decoder scores the 93 phonemes, then
-    ``[EOS]``, ``[UNK]`` and ``[SPC]``. ``[BOS]`` and ``[PAD]`` are never labels, and hold
-    the slot past the last."""
+    ``[EOS]``, ``[UNK]``, ``[SPC]``, ``[BOS]``, ``[EN]`` and ``[ES]``. ``[BOS]`` is a label
+    since a row opens with a language token, which the decoder is fed first. ``[--]`` only
+    opens a row and ``[PAD]`` marks a position that is not scored, so neither is ever a
+    label, and both hold the slot past the last."""
     table = load_phoneme_table()
     slot = {name: int(table.output_slot[row]) for name, row in table.row_index.items()}
 
     assert [slot[name] for name in table.phonemes] == list(range(93))
     assert (slot["[EOS]"], slot["[UNK]"], slot["[SPC]"]) == (93, 94, 95)
-    assert slot["[BOS]"] == slot["[PAD]"] == 96
-    assert PREDICTED_SPECIAL_TOKENS == ("[EOS]", "[UNK]", "[SPC]")
+    assert (slot["[BOS]"], slot["[EN]"], slot["[ES]"]) == (96, 97, 98)
+    assert slot["[--]"] == slot["[PAD]"] == 99
+    assert sorted(slot.values()) == [*range(99), 99, 99]
+    assert PREDICTED_SPECIAL_TOKENS == ("[EOS]", "[UNK]", "[SPC]", "[BOS]", "[EN]", "[ES]")
 
     # Slot i is row i of `phonetic_features`, which is how a slot's score is built.
     for name in ("K", "AE1", "_", "_RR_"):
@@ -243,8 +278,8 @@ def test_output_slot_places_the_phonemes_then_the_predicted_special_tokens():
 
 
 def test_features_of_inverts_the_multi_hot_encoding():
-    """For a real phoneme the feature set is its CSV row; for a special token it is the
-    single dedicated column.
+    """For a real phoneme the feature set is its CSV row; for a special or language token
+    it is the single dedicated column.
 
     Together they cover every row, which is what makes a `(B, L)` tensor of row ids
     lossless against a ragged `list[list[Tensor]]` of feature ids. See
@@ -254,7 +289,7 @@ def test_features_of_inverts_the_multi_hot_encoding():
     table = load_phoneme_table()
 
     for phoneme, row in table.row_index.items():
-        if phoneme in SPECIAL_TOKENS:
+        if phoneme in (*SPECIAL_TOKENS, *LANGUAGE_TOKENS):
             expected = [table.feature_of(phoneme)]
         else:
             values = torch.tensor(csv.loc[phoneme].values)
@@ -289,7 +324,7 @@ def test_fingerprint_matches_the_committed_digest():
     Changing the recipe (the row-name encoding, the truncation length, the byte cast)
     silently invalidates every fingerprint already recorded, so it must break here first.
     """
-    assert load_phoneme_table().fingerprint == "7ec53c751f53eb0a"
+    assert load_phoneme_table().fingerprint == "819ebaa7f2a239ce"
 
 
 def test_fingerprint_is_stable_and_order_sensitive():

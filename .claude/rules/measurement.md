@@ -65,25 +65,26 @@ below:
 
 | nodes | how they read the recording |
 |---|---|
-| 6 tokenizer: the orthographic ids and masks, and the phonological masks | exactly, as at `a3cb285` |
-| 2 tokenizer: the phonological feature sets of each side | exactly, with three recorded feature sets rewritten by hand |
-| 1 tokenizer: the targets | the same, on the features of the row ids the labels now hold, read from the table |
-| 1 vocabulary | exactly; `orth_vocab_size` as the size before the 16 Spanish characters, and each recorded phonological id as the one feature column of the row the spec holds |
+| 4 tokenizer: the orthographic ids and masks | exactly, as at `a3cb285` |
+| 2 tokenizer: the phonological masks | exactly, from the second position |
+| 2 tokenizer: the phonological feature sets of each side | exactly from the second position, with three recorded feature sets rewritten by hand; the first position is `[--]` and is not padding |
+| 1 tokenizer: the targets | the same, on the features of the row ids the labels now hold, read from the table; the first label is `[BOS]` |
+| 1 vocabulary | exactly; `orth_vocab_size` as the size before the 16 Spanish characters, `phon_vocab_size` as the size before the 3 language tokens, and each recorded phonological id as the one feature column of the row the spec holds |
 | 1 gradient of the phonological embedding | the recording is checked to be the feature count over its own sets, and the model's gradient is compared with that count over the rewritten sets, both at the tolerance it has always had |
 | 1 gradient of the position table | exactly: the recording is the count of rows per slot, and no parameter is left for it to reach |
 | 1 input without phonology | exactly on the recorded stand-in; its generation is compared with an input carrying both modalities |
-| 3 generations that write phonology | that the recorded tokens, probabilities and vectors say one thing; then which fields are filled, the recorded `[BOS]` that opens each sequence, the id range and the dtype |
-| 3 logits that hold phonology | which outputs are filled, the recorded batch size, sequence length and dtype, and that each position is a distribution over the table's rows |
+| 3 generations that write phonology | that the recorded tokens, probabilities and vectors say one thing; then which fields are filled, that each sequence opens with `[--]` and then the recorded `[BOS]`, the id range and the dtype |
+| 3 logits that hold phonology | which outputs are filled, the recorded batch size and dtype, the recorded sequence length and one position more, and that each position is a distribution over the table's rows |
 | 2 embeddings, 1 logits and 2 generations that write orthography alone | form only: which outputs are filled, shape, dtype, finiteness, id range |
 
-That is 6 nodes reading the recording as they did and 18 changed. None is deleted and
+That is 4 nodes reading the recording as they did and 20 changed. None is deleted and
 none is emptied: each still fails on some change to the recording. What the model
 computes is pinned against reference and analytic oracles in
 `tests/domain/model/test_rotary_layers.py`, `tests/domain/model/test_any_length.py` and
 `tests/domain/model/test_max_new_tokens.py`, not against a re-recording.
 
 **The phoneme table has seven more rows than the recording saw, and those rows moved no
-node.** The table holds 98 rows, with seven Spanish phonemes at rows 91 to 97. At
+node.** The table then held 98 rows, with seven Spanish phonemes at rows 91 to 97. At
 `d2da1cf`, the commit that added them, all 24 nodes passed with the test file and the
 fixture untouched. Three things made that so. The recording holds
 phonology as feature sets, not row ids. Its nine words are English. Every row those
@@ -118,6 +119,16 @@ phonological row ended on its first step, which was a fact about those weights. 
 
 That last row holds because the two readers are the last modules built, so no other
 parameter's draws from the seed depend on their shapes.
+
+**The recording has no language token, and the file was still not touched.** A
+phonological row opens with a language token and then `[BOS]` (`docs/decisions/0020`), and
+the table has three more rows and columns for the tokens. The fixture's words carry no
+language, so the token is `[--]`. Each phonological tensor is read from its second
+position, where it lines up with the recording, and the first position is asserted to be
+what it must: `[--]` in the ids, never padding, and `[BOS]` in the labels. The recorded
+`phon_vocab_size` of 36 is read exactly, as the count of feature columns before the three
+language tokens. A generated row is asserted to open with `[--]` and then the recorded
+`[BOS]`. LANGUAGE_TOKEN_MEASURED
 
 **Three recorded phonemes are coded differently, and the file was still not touched.**
 `docs/decisions/0018` recodes eight rows of the table. The fixture's nine words use three
@@ -197,7 +208,7 @@ Re-measure rather than reuse these figures if the shapes, the optimizer or the d
 change. Reruns of an unchanged tree are bit-exact, 169 of 169 tensors, so any nonzero
 difference between two runs of the same code indicates a real nondeterminism, not noise.
 
-A default model has 169 parameter tensors and 625568 scalars, at `d_embedding` 2 and an
+A default model has 169 parameter tensors and 625955 scalars, at `d_embedding` 2 and an
 orthographic vocabulary of 125.
 
 ## Splitting exact from approximate
@@ -289,10 +300,10 @@ wrong output rather than an error. Since record 0019 every id outside the table 
 
 | space | range | what it indexes | where it appears |
 |---|---|---|---|
-| row | 0 to 97 | phoneme table rows (93 phonemes and 5 specials) | the phonological `ids` and `labels` of `BridgeInput.phon` and `BridgeTarget.phon`, `GenerationOutput.phon_tokens`, `VocabSpec.phon_*_row`, `Model.embed_phon_tokens`, `PhonemeTokenizer.decode` |
-| feature | 0 to 35 | phonetic feature columns (31 base plus 5 specials) | `PhonemeTable.features_of`, and the rows of the model's `phonology_embedding`. Nothing a caller is handed |
+| row | 0 to 100 | phoneme table rows (93 phonemes, 5 specials and 3 language tokens) | the phonological `ids` and `labels` of `BridgeInput.phon` and `BridgeTarget.phon`, `GenerationOutput.phon_tokens`, `VocabSpec.phon_*_row`, `Model.embed_phon_tokens`, `PhonemeTokenizer.decode` |
+| feature | 0 to 38 | phonetic feature columns (31 base, 5 specials and 3 language tokens) | `PhonemeTable.features_of`, and the rows of the model's `phonology_embedding`. Nothing a caller is handed |
 
-Current table fingerprint: `7ec53c751f53eb0a`. A checkpoint recording a different one was
+Current table fingerprint: `819ebaa7f2a239ce`. A checkpoint recording a different one was
 trained against a different `phonreps.csv` and its phoneme ids may not mean the same things.
 
 ## Running things

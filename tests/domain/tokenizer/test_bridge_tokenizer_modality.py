@@ -1,4 +1,4 @@
-"""Pins a missing modality, the start of orthographic generation, and the tokenizer's ids.
+"""Pins a missing modality, the start of generation in each modality, and the tokenizer's ids.
 
 Three properties nothing else asserts:
 
@@ -6,8 +6,8 @@ Three properties nothing else asserts:
   carrying ``None`` where the phonemes would be. No tensor stands in for it.
 * **a data condition is not an argument error**: a word with no pronunciation gives
   ``None``; a language code that does not exist, or rows in the wrong form, raises.
-* **``orth_start`` is what training feeds the decoder first**: ``[LANG, BOS]``, the first
-  two ids of any target whose first word is in that language.
+* **``orth_start`` and ``phon_start`` are what training feeds each decoder first**:
+  ``[LANG, BOS]``, the first two ids of any target whose first word is in that language.
 
 Oracles: hand-written ids, the lexicon, and the target encoding itself for the start.
 """
@@ -120,30 +120,44 @@ def test_languages_are_one_entry_per_row(tok, encoder):
     assert encode([WORD, "dog"], ("EN", None)) is not None
 
 
-def test_orth_start_is_lang_then_bos_for_each_row(tok):
-    """Oracle: hand-written ids. 6, 7 and 8 are ``--``, ``EN`` and ``ES``; 0 is ``[BOS]``."""
-    start = tok.orth_start(["ES", "EN", None, "es"])
-    assert start.tolist() == [[8, 0], [7, 0], [6, 0], [8, 0]]
+# The start of each modality for the codes ES, EN, none and es, written out by hand.
+# Orthography: 6, 7 and 8 are ``--``, ``EN`` and ``ES``, and 0 is ``[BOS]``. Phonology: rows
+# 98, 99 and 100 are ``[--]``, ``[EN]`` and ``[ES]``, and row 86 is ``[BOS]``.
+STARTS = {
+    "orth": [[8, 0], [7, 0], [6, 0], [8, 0]],
+    "phon": [[100, 86], [99, 86], [98, 86], [100, 86]],
+}
+
+
+@pytest.mark.parametrize("modality", ["orth", "phon"])
+def test_a_start_is_lang_then_bos_for_each_row(tok, modality):
+    """Oracle: hand-written ids."""
+    start = getattr(tok, f"{modality}_start")(["ES", "EN", None, "es"])
+    assert start.tolist() == STARTS[modality]
     assert start.dtype == torch.long
 
 
-def test_orth_start_is_what_training_feeds_the_decoder_first(tok):
+@pytest.mark.parametrize("modality", ["orth", "phon"])
+def test_a_start_is_what_training_feeds_the_decoder_first(tok, modality):
     """Oracle: the target encoding. Whatever follows, a target whose first word is in a
     language opens with that language's start, so generation continues from a state
     training produced. The third row changes language after its first word."""
     texts, languages = ["cat", "no me", "the gato"], ["EN", "ES", "EN ES"]
-    target = tok.encode_target(texts, languages)
-    assert torch.equal(tok.orth_start(["EN", "ES", "EN"]), target.orth.ids[:, :2])
+    target = getattr(tok.encode_target(texts, languages), modality)
+    start = getattr(tok, f"{modality}_start")(["EN", "ES", "EN"])
+    assert torch.equal(start, target.ids[:, :2])
 
 
-def test_orth_start_takes_one_code_per_row(tok):
+@pytest.mark.parametrize("modality", ["orth", "phon"])
+def test_a_start_takes_one_code_per_row(tok, modality):
     """It names the first word's language. Later words are the decoder's to write."""
+    build = getattr(tok, f"{modality}_start")
     with pytest.raises(ValueError, match="2 language codes"):
-        tok.orth_start(["EN ES"])
+        build(["EN ES"])
     with pytest.raises(ValueError, match="Invalid languages"):
-        tok.orth_start(["FR"])
+        build(["FR"])
     with pytest.raises(ValueError, match="one entry per row"):
-        tok.orth_start("EN")
+        build("EN")
 
 
 def test_vocabulary_sizes_come_from_the_child_tokenizers(tok):
@@ -165,11 +179,11 @@ def test_special_ids_are_read_from_the_child_tokenizers(tok):
 
 
 def test_phonological_labels_are_the_fed_phonemes_one_position_on(tok):
-    """Oracle: the phoneme table. The decoder is fed ``[BOS], K, AE1, T`` and scored
-    against ``K, AE1, T, [EOS]``, each a row id."""
+    """Oracle: the phoneme table. The decoder is fed ``[EN], [BOS], K, AE1, T`` and scored
+    against ``[BOS], K, AE1, T, [EOS]``, each a row id."""
     table = tok.phoneme_tokenizer.phoneme_table
     target = tok.encode_target([WORD], ["EN"]).phon
-    fed = [table.row_index["[BOS]"], *(table.row_of(p) for p in ("K", "AE1", "T"))]
+    fed = [table.row_index[name] for name in ("[EN]", "[BOS]", "K", "AE1", "T")]
 
     assert target.ids.tolist() == [fed]
     assert target.labels.tolist() == [[*fed[1:], table.row_index["[EOS]"]]]
@@ -188,13 +202,18 @@ def test_padded_label_positions_carry_the_loss_ignore_index(tok):
 
 
 def test_decode_names_each_token_and_leaves_out_the_frame(tok):
-    """Oracle: the names written out by hand. ``[BOS]``, ``[EOS]`` and ``[PAD]`` frame a
-    row and are not part of what it says; a gap between words is."""
-    ids = tok.encode_input(["a cat", "at"], ["EN", "EN"]).phon.ids
-    assert tok.phoneme_tokenizer.decode(ids.tolist()) == [
-        ["AH0", "[SPC]", "K", "AE1", "T"],
-        ["AE1", "T"],
+    """Oracle: the names written out by hand. ``[BOS]``, ``[EOS]``, ``[PAD]`` and the
+    language tokens frame a row and are not part of what it says; a gap between words is.
+    The third row changes language, so a language token inside a row is left out too."""
+    ids = tok.encode_input(["a cat", "at", "no me"], ["EN", "EN", "ES EN"]).phon.ids
+    said = [["AH0", "[SPC]", "K", "AE1", "T"], ["AE1", "T"], ["N", "AO1", "[SPC]", "M", "IY1"]]
+    assert tok.phoneme_tokenizer.decode(ids.tolist()) == said
+    assert tok.decode(phono_indices=ids.tolist()) == {"phonological": said}
+
+
+def test_decode_leaves_out_every_language_token_and_keeps_unk(tok):
+    """Oracle: hand-written row ids. 98, 99 and 100 are ``[--]``, ``[EN]`` and ``[ES]``;
+    86, 87 and 90 frame a row; 88 and 89 are ``[UNK]`` and ``[SPC]``, which a row says."""
+    assert tok.phoneme_tokenizer.decode([[98, 86, 88, 89, 99, 66, 89, 100, 87, 90]]) == [
+        ["[UNK]", "[SPC]", "K", "[SPC]"]
     ]
-    assert tok.decode(phono_indices=ids.tolist()) == {
-        "phonological": [["AH0", "[SPC]", "K", "AE1", "T"], ["AE1", "T"]]
-    }

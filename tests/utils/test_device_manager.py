@@ -62,7 +62,8 @@ def test_every_pathway_generates_on_a_cuda_device_requested_without_an_index(mon
     model.to(manager.device)
     tokenizer = BridgeTokenizer()
     inputs = tokenizer.encode_input(WORDS).to(manager.device)
-    start = tokenizer.orth_start([None] * len(WORDS)).to(manager.device)
+    orth_start = tokenizer.orth_start([None] * len(WORDS)).to(manager.device)
+    phon_start = tokenizer.phon_start([None] * len(WORDS)).to(manager.device)
 
     assert next(model.parameters()).device.type == "cuda"
     assert inputs.phon.pad_mask.device.type == "cuda"
@@ -71,7 +72,12 @@ def test_every_pathway_generates_on_a_cuda_device_requested_without_an_index(mon
     for pathway in ("o2p", "op2op", "p2o", "p2p", "o2o"):
         try:
             output = model.generate(
-                inputs, pathway, max_new_tokens=4, orth_start=start, deterministic=True
+                inputs,
+                pathway,
+                max_new_tokens=4,
+                orth_start=orth_start,
+                phon_start=phon_start,
+                deterministic=True,
             )
         except Exception as exc:
             outcomes[pathway] = f"{type(exc).__name__}: {exc}"

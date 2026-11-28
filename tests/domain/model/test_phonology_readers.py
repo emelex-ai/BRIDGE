@@ -1,8 +1,9 @@
 """The two readers of the phonological decoder's state, against analytic oracles.
 
-The kind reader chooses between "a phoneme" and each predicted special token. The phoneme
-reader scores the 31 phonetic features, and a phoneme's score is the sum of the scores of
-the features it has. See ``docs/decisions/0019``.
+The kind reader chooses between "a phoneme" and each predicted special token, the two
+language tokens a row can switch to among them. The phoneme reader scores the 31 phonetic
+features, and a phoneme's score is the sum of the scores of the features it has. See
+``docs/decisions/0019``.
 
 Where a test needs particular scores it sets the readers' weights to zero and writes the
 biases by hand, so the scores are the biases whatever the state is.
@@ -25,7 +26,7 @@ ROW = TABLE.row_index
 PHONEMES = TABLE.phonemes
 PHONEME_ROWS = torch.tensor([ROW[name] for name in PHONEMES])
 SPECIAL_ROWS = torch.tensor([ROW[token] for token in PREDICTED_SPECIAL_TOKENS])
-NEVER_ROWS = torch.tensor([ROW["[BOS]"], ROW["[PAD]"]])
+NEVER_ROWS = torch.tensor([ROW["[--]"], ROW["[PAD]"]])
 FEATURE_NAMES = [
     name.lstrip("#")
     for name in pd.read_csv(f"{get_project_root()}/bridge/core/phonreps.csv").columns[1:]
@@ -63,13 +64,34 @@ def feature_scores(**on: float) -> torch.Tensor:
 
 def test_every_row_has_a_probability_and_they_sum_to_one(model, states):
     """Oracle: invariant. The two choices together are one distribution over the rows of
-    the table. ``[BOS]`` and ``[PAD]`` are never labels, so they get exactly none."""
+    the table. ``[--]`` and ``[PAD]`` are never labels, so they get exactly none: a row
+    can open unspecified, and the decoder cannot switch to unspecified. Every other row
+    is a phoneme or a predicted special token, and none of those is left out."""
+    assert sorted([*PHONEME_ROWS.tolist(), *SPECIAL_ROWS.tolist(), *NEVER_ROWS.tolist()]) == list(
+        range(TABLE.num_rows)
+    )
     log_probs = model._phon_log_probs(states)
-    assert log_probs.shape == (len(states), TABLE.num_rows)
+    assert log_probs.shape == (len(states), TABLE.num_rows) == (50, 101)
     assert torch.allclose(log_probs.exp().sum(-1), torch.ones(len(states)), atol=1e-5)
     assert bool((log_probs[:, NEVER_ROWS] == float("-inf")).all())
     assert bool(torch.isfinite(log_probs[:, PHONEME_ROWS]).all())
     assert bool(torch.isfinite(log_probs[:, SPECIAL_ROWS]).all())
+
+
+def test_the_unspecified_language_and_padding_are_never_drawn(model, states):
+    """Oracle: invariant. A row never given a language opens with ``[--]``, and no label
+    holds it, so no way of choosing a token may write it. With every kind scored alike,
+    10000 draws hold neither ``[--]`` nor ``[PAD]``. The control is ``[EN]`` and ``[ES]``,
+    which a row can switch to: each is one kind in seven, and both are drawn."""
+    set_scores(model, kind=[0.0] * 7)
+    probs = model._phon_log_probs(states).exp()
+    drawn = torch.multinomial(
+        probs, 200, replacement=True, generator=torch.Generator().manual_seed(0)
+    )
+
+    assert not bool(torch.isin(drawn, NEVER_ROWS).any())
+    assert bool((drawn == ROW["[EN]"]).any()) and bool((drawn == ROW["[ES]"]).any())
+    assert torch.allclose(probs[:, ROW["[EN]"]], torch.full((len(states),), 1 / 7), atol=1e-6)
 
 
 def test_the_kinds_are_a_softmax_of_the_kind_scores(model, states):
@@ -116,15 +138,17 @@ def test_every_phoneme_can_be_made_the_most_probable(model, states):
     constraint to 31 scores leaves no phoneme out of reach."""
     features = TABLE.phonetic_features
     for index, name in enumerate(PHONEMES):
-        set_scores(model, kind=[10.0, 0, 0, 0], features=8.0 * (2 * features[index] - 1))
+        set_scores(model, kind=[10.0, 0, 0, 0, 0, 0, 0], features=8.0 * (2 * features[index] - 1))
         chosen = model.choose_phon_rows(model._phon_log_probs(states[:2]))
         assert chosen.tolist() == [ROW[name]] * 2, name
 
 
-def test_a_special_label_sends_no_gradient_to_the_feature_scorer(model, states):
-    """Oracle: invariant. At a position labelled ``[EOS]`` or ``[SPC]`` the loss is the
-    kind reader's alone, so the feature scorer's gradient is exactly zero. The control is
-    a phoneme label, which must reach it."""
+@pytest.mark.parametrize("special", ["[EOS]", "[SPC]", "[UNK]", "[BOS]", "[EN]", "[ES]"])
+def test_a_special_label_sends_no_gradient_to_the_feature_scorer(model, states, special):
+    """Oracle: invariant. At a position labelled with a special token or a language token
+    the loss is the kind reader's alone, so the feature scorer's gradient is exactly zero.
+    A switch of language is therefore learnt as a kind, like ``[EOS]``. The control is a
+    phoneme label, which must reach the feature scorer."""
 
     def gradients(label: str) -> tuple[torch.Tensor, torch.Tensor]:
         model.zero_grad(set_to_none=True)
@@ -135,10 +159,9 @@ def test_a_special_label_sends_no_gradient_to_the_feature_scorer(model, states):
             model.linear_phonology_kind.weight.grad.abs().sum(),
         )
 
-    for special in ("[EOS]", "[SPC]", "[UNK]"):
-        feature_gradient, kind_gradient = gradients(special)
-        assert feature_gradient == 0, special
-        assert kind_gradient > 0, special
+    feature_gradient, kind_gradient = gradients(special)
+    assert feature_gradient == 0
+    assert kind_gradient > 0
     assert gradients("K")[0] > 0
 
 
@@ -164,25 +187,28 @@ def test_generation_is_teacher_forcing_on_what_it_wrote(model, deterministic):
     """Oracle: invariant. Generation feeds a written token back through the embedding
     training uses, so feeding the decoder a generated row in one pass reproduces the
     probabilities each step saw. Row ids are compared exactly, and no row holds a token
-    that is never written."""
+    that is never written: ``[--]`` sits where the start put it and nowhere after.
+
+    The six rows open in the three languages, twice over."""
     generator = torch.Generator().manual_seed(1)
     orth = torch.randint(0, VOCAB.orth_vocab_size, (6, 5), generator=generator)
     mask = torch.zeros_like(orth, dtype=torch.bool)
     memory = model.embed_o(orth, mask)
-    start = torch.full((6, 1), VOCAB.phon_bos_row)
+    start = torch.tensor([[ROW[token], ROW["[BOS]"]] for token in ("[--]", "[EN]", "[ES]")] * 2)
 
     torch.manual_seed(0)
     probs, tokens = model.phonology_decoder_loop(start, memory, 9, deterministic)
 
-    assert tokens.shape[0] == 6 and bool((tokens[:, 0] == VOCAB.phon_bos_row).all())
-    assert not bool((tokens[:, 1:] == VOCAB.phon_bos_row).any())
+    assert tokens.shape[0] == 6 and torch.equal(tokens[:, :2], start)
+    assert not bool((tokens[:, 2:] == ROW["[--]"]).any())
 
     padding = torch.zeros_like(tokens[:, :-1], dtype=torch.bool)
     forced = model._decode_phon(memory, tokens[:, :-1], padding).transpose(1, 2)
     for row, kept in enumerate(probs):
-        # The first entry is the placeholder for [BOS]; step i saw the prefix of length i.
-        for step, seen in enumerate(kept[1:]):
-            assert torch.allclose(forced[row, step].exp(), seen, atol=1e-5)
+        # Two placeholders open a history, for [LANG] and [BOS]. Step i decoded the prefix
+        # of length 2 + i and read its last position, which is position 1 + i of the pass.
+        for step, seen in enumerate(kept[2:]):
+            assert torch.allclose(forced[row, 1 + step].exp(), seen, atol=1e-5)
         if deterministic:
-            written = tokens[row, 1 : len(kept)]
-            assert torch.equal(model.choose_phon_rows(forced[row, : len(kept) - 1]), written)
+            written = tokens[row, 2 : len(kept)]
+            assert torch.equal(model.choose_phon_rows(forced[row, 1 : len(kept) - 1]), written)

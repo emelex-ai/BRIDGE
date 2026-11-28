@@ -62,5 +62,5 @@ def test_a_symbol_with_no_row_does_encode_to_unk(tmp_path):
 
     assert encoded is not None
     assert encoded.ids.tolist() == [
-        [row["[BOS]"], row["K"], row["[UNK]"], row["AA0"], row["[EOS]"]]
+        [row["[ES]"], row["[BOS]"], row["K"], row["[UNK]"], row["AA0"], row["[EOS]"]]
     ]

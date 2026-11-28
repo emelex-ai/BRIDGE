@@ -81,15 +81,16 @@ def test_a_row_is_stored_as_one_example_of_four_fields(pairs):
 
 
 def test_each_side_is_encoded_from_its_own_string_and_languages(pairs):
-    """Oracle: hand-written phoneme rows. 86 and 87 are ``[BOS]`` and ``[EOS]``.
+    """Oracle: hand-written phoneme rows. 86 and 87 are ``[BOS]`` and ``[EOS]``, and 99
+    and 100 are ``[EN]`` and ``[ES]``.
 
     Row 0 reads the English "no" and is taught the Spanish one; row 1 is the reverse.
     Sides exchanged, or one language used for both, cannot give these four rows.
     """
-    assert pairs[0].input.phon.ids.tolist() == [[86, 69, 33, 87]]
-    assert pairs[0].target.phon.ids.tolist() == [[86, 69, 22]]
-    assert pairs[1].input.phon.ids.tolist() == [[86, 69, 22, 87]]
-    assert pairs[1].target.phon.ids.tolist() == [[86, 69, 33]]
+    assert pairs[0].input.phon.ids.tolist() == [[99, 86, 69, 33, 87]]
+    assert pairs[0].target.phon.ids.tolist() == [[100, 86, 69, 22]]
+    assert pairs[1].input.phon.ids.tolist() == [[100, 86, 69, 22, 87]]
+    assert pairs[1].target.phon.ids.tolist() == [[99, 86, 69, 33]]
 
     idx_2_char = pairs.tokenizer.char_tokenizer.idx_2_char
     batch = pairs[0:2]
@@ -315,8 +316,8 @@ def test_a_target_language_column_is_read_without_a_language_column(tmp_path, lo
         )
     )
     assert dataset.examples == [Example("no", ("EN",), "no", ("ES",))]
-    assert dataset[0].input.phon.ids.tolist() == [[86, 69, 33, 87]]
-    assert dataset[0].target.phon.ids.tolist() == [[86, 69, 22]]
+    assert dataset[0].input.phon.ids.tolist() == [[99, 86, 69, 33, 87]]
+    assert dataset[0].target.phon.ids.tolist() == [[100, 86, 69, 22]]
 
 
 def test_a_target_language_column_is_read_as_written(pairs):
