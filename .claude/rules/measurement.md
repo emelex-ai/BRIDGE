@@ -306,7 +306,7 @@ uv run ruff check . && uv run ruff format --check .
 The suite runs in about fifteen and a half seconds. The pronunciation lexicon parse is
 memoised process-wide, and a change that takes the suite well past that figure has
 probably reintroduced per-instance parsing, which cost 45 seconds before the memo
-(measured 2026-08-30). Currently 1091 passed and 7 skipped, in 15.40 to 15.62 s by
+(measured 2026-08-30). The recorded baseline had 1091 passed and 7 skipped, in 15.40 to 15.62 s by
 pytest's own count and 18.27 to 18.66 s of wall clock, which includes interpreter start.
 Measured 2026-11-27 on the code of `9fe6f58`: three runs of `pytest -q -p no:cacheprovider`
 with `OMP_NUM_THREADS=1` and `MKL_NUM_THREADS=1`, load average 2.7 to 3.6. That is no
@@ -321,6 +321,10 @@ is listed under Known defects. No test is skipped for want of a GPU on a machine
 one. With the thread variables unset, all 1091 were run and passed, so no tolerance in
 them is tuned to one thread. The suite took 12.9 s before the pipeline
 stopped running `gc.collect()` every ten steps.
+
+The row-id bounds checks for issue #300 add four CPU cases. On macOS arm64, Python 3.12.16
+and PyTorch 2.12.0, the suite reported 1089 passed and 13 skipped with both thread variables
+set to one. This local run does not replace the timing baseline above.
 
 `mypy` is clean over `bridge/`. CI enforces it rather than advising, as of 2026-09-16.
 
