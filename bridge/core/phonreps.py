@@ -135,7 +135,13 @@ class PhonemeTable:
         return self.base_dim + SPECIAL_TOKENS.index(special_token)
 
     def features_of(self, row: int) -> torch.Tensor:
-        """Active feature indices of one row, the inverse of the multi-hot encoding."""
+        """Active feature indices of one row, the inverse of the multi-hot encoding.
+
+        Raises:
+            ValueError: If the row id is outside the phoneme table.
+        """
+        if not 0 <= row < self.num_rows:
+            raise ValueError(f"Invalid phoneme row id {row}; expected 0 to {self.num_rows - 1}.")
         return torch.nonzero(self.multihot[row]).flatten()
 
 

@@ -10,6 +10,7 @@ import os
 import re
 
 import pandas as pd
+import pytest
 import torch
 
 from bridge.core.phonreps import (
@@ -58,6 +59,17 @@ def test_phoneme_rows_reproduce_the_feature_table():
         assert torch.equal(table.multihot[index, : table.base_dim], expected), phoneme
         # A real phoneme never carries a special-token feature.
         assert not table.multihot[index, table.base_dim :].any(), phoneme
+
+
+@pytest.mark.parametrize("as_tensor", [False, True])
+@pytest.mark.parametrize("invalid_end", ["negative", "past_last"])
+def test_features_of_rejects_invalid_row_ids(as_tensor, invalid_end):
+    table = load_phoneme_table()
+    row = -1 if invalid_end == "negative" else table.num_rows
+    with pytest.raises(
+        ValueError, match=rf"Invalid phoneme row id {row}.*0 to {table.num_rows - 1}"
+    ):
+        table.features_of(torch.tensor(row) if as_tensor else row)
 
 
 def test_phonetic_features_are_the_csv_rows_in_csv_order():
