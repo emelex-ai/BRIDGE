@@ -225,8 +225,10 @@ out, so `garçon` decodes as `garon`. No shipped lexicon word holds one.
 
 ## A dataset row is an input and a target
 
-`BridgeDataset` (`bridge/domain/data/bridge_dataset.py`) reads a csv or a pkl file with
-four columns.
+`BridgeDataset` (`bridge/domain/data/bridge_dataset.py`) reads local csv and pkl files.
+For a path starting with `gs://`, `DatasetConfig` requires a bucket and a blob ending
+in `.csv` (case insensitive), such as `gs://bucket/training/rows.csv`. The caller
+supplies the storage client. Both sources support the same columns.
 
 | column | holds | when the column is missing |
 |---|---|---|

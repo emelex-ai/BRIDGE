@@ -2,11 +2,19 @@ import json
 import pickle
 from unittest.mock import Mock
 
+import pandas as pd
 import pytest
 import torch
 
 from bridge.domain.data import BridgeDataset, CSVReader
-from bridge.domain.datamodels import BridgeBatch, BridgeInput, BridgeTarget, Target, Tokens
+from bridge.domain.datamodels import (
+    BridgeBatch,
+    BridgeInput,
+    BridgeTarget,
+    DatasetConfig,
+    Target,
+    Tokens,
+)
 from bridge.domain.tokenizer import BridgeTokenizer
 
 
@@ -97,6 +105,47 @@ def test_dataset_initialization(bridge_dataset, mock_dataset_file):
     assert len(bridge_dataset.examples) == 2
     assert inputs_of(bridge_dataset) == ["cat", "dog"]
     assert [example.target for example in bridge_dataset.examples] == ["cat", "dog"]
+
+
+@pytest.mark.parametrize("path", [" gs://bucket/rows.csv", "nowhere/gs://rows.csv"])
+def test_only_a_gcs_prefix_skips_the_local_file_check(path, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(FileNotFoundError, match="Dataset file not found") as error:
+        DatasetConfig(dataset_filepath=path)
+    assert path in str(error.value)
+
+
+@pytest.mark.parametrize(
+    ("path", "reason"),
+    [
+        ("gs://", "bucket and blob"),
+        ("gs://bucket", "bucket and blob"),
+        ("gs://bucket/", "bucket and blob"),
+        ("gs:///rows.csv", "bucket and blob"),
+        ("gs://bucket/rows.pkl", ".csv"),
+        ("gs://bucket/data.txt", ".csv"),
+        ("gs://bucket/rows", ".csv"),
+    ],
+)
+def test_invalid_gcs_dataset_paths_raise_at_configuration(path, reason):
+    with pytest.raises(ValueError) as error:
+        DatasetConfig(dataset_filepath=path)
+    assert reason in str(error.value)
+    assert repr(path) in str(error.value)
+
+
+def test_gcs_reader_receives_the_entire_blob_name(mock_gcs_client, shared_tokenizer):
+    mock_gcs_client.read_csv.return_value = pd.DataFrame(
+        {"word_raw": ["cat"], "target_raw": ["cat"]}
+    )
+    config = DatasetConfig(dataset_filepath="gs://bucket/folder/gs://rows.CSV")
+    dataset = BridgeDataset(config, mock_gcs_client, tokenizer=shared_tokenizer)
+
+    assert inputs_of(dataset) == ["cat"]
+    mock_gcs_client.read_csv.assert_called_once()
+    kwargs = mock_gcs_client.read_csv.call_args.kwargs
+    assert kwargs["bucket_name"] == "bucket"
+    assert kwargs["blob_name"] == "folder/gs://rows.CSV"
 
 
 def test_dataset_length(bridge_dataset):
