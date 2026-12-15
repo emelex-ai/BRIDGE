@@ -12,6 +12,7 @@ from typing import NamedTuple, Protocol
 import pandas as pd
 
 from bridge.domain.datamodels import BridgeBatch, DatasetConfig
+from bridge.domain.datamodels.dataset_config import gcs_csv_location
 from bridge.domain.tokenizer.bridge_tokenizer import BridgeTokenizer
 from bridge.domain.tokenizer.languages import UNSPECIFIED, RowLanguages, per_word_languages
 
@@ -112,10 +113,9 @@ class BridgeDataset:
         logger.info(f"Loaded {len(self.examples)} examples.")
 
     def _load_raw_dataframe(self, path: str) -> pd.DataFrame:
-        if path.startswith("gs://"):
-            parts = path.replace("gs://", "").split("/", 1)
-            bucket, blob = parts[0], parts[1]
-            return self._read_gcs_csv(bucket, blob)
+        location = gcs_csv_location(path)
+        if location is not None:
+            return self._read_gcs_csv(*location)
         ext = Path(path).suffix.lower()
         if ext == ".csv":
             df = pd.read_csv(
